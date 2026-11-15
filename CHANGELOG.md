@@ -4,6 +4,26 @@ All notable changes to `pycheck-neuron` are documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.2.0] — 2026-11-13
+
+### Added
+- **Modern Quant Stack & Polars / PyTorch / JAX Lookahead Detection**:
+  - Polars expression support: `pl.col().shift(n=-1)` (T001), `pl.col().pct_change(n=-1)` (T005), `pl.col().diff(n=-1)` (T014).
+  - Polars backfilling: `pl.col().backward_fill()` and `pl.col().fill_null(strategy="backward")` (T007).
+  - Polars centered rolling: `pl.col().rolling_mean(..., center=True)`, `rolling_std`, etc. (T009).
+  - Polars asof joins: `df.join_asof(..., strategy="forward" | "nearest")` (T016).
+  - Deep learning time-series tensor rotation: `torch.roll(shifts=-N)` and `jnp.roll(-N)` (T019).
+- **Configuration & Ignore System**:
+  - Seamless support for project configuration via `pyproject.toml` (`[tool.pycheck]`) and `.pycheck.toml`.
+  - Configurable `ignore = ["..."]`, `select = ["..."]`, `exclude = ["..."]`, `quiet`, and `info`.
+  - Added CLI flags `--config / -c`, `--ignore`, and `--select`.
+
+### Fixed
+- **Adversarial Stress Test Edge Cases**:
+  - **B16 (Semantic Partition Slicing)**: Added AST-level temporal comparison filtering (`df[df['date'] > cutoff]` and `.query('date > @cutoff')`), tracking test contamination even when misleadingly named `X_train`.
+  - **B18 (Index Arithmetic Lookahead)**: Added detection for lookup-key and index-offset shifting (`.set_index(df['ts'] - 1)`) in `T001`.
+  - Validated 350 tests passing with 0 failures and all stress cases green.
+
 ## [1.1.2] — 2026-11-12
 
 ### Changed

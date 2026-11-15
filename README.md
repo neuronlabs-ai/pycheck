@@ -200,6 +200,29 @@ Returns structured output for automated pipelines:
 ]
 ```
 
+### Project Configuration (`pyproject.toml` or `.pycheck.toml`)
+
+PyCheck automatically detects and respects project-level configuration in `pyproject.toml` or `.pycheck.toml`:
+
+```toml
+[tool.pycheck]
+ignore = ["C001", "U002"]
+exclude = ["tests", "legacy"]
+info = false
+quiet = false
+```
+
+Or override dynamically via CLI flags:
+```bash
+pycheck . --ignore C001,U002 --select T001,T010 -c pyproject.toml
+```
+
+### Modern Quant Stack Support (Polars, PyTorch, JAX)
+
+PyCheck natively guards both Pandas and modern high-performance quantitative computing pipelines:
+- **Polars Expression Engine**: Detects lookaheads in `pl.col("close").shift(n=-1)`, `pct_change(n=-1)`, `diff(n=-1)`, `backward_fill()`, `fill_null(strategy="backward")`, `rolling_mean(center=True)`, and `join_asof(strategy="forward" | "nearest")`.
+- **Deep Learning Time Series**: Detects future tensor index rotation via `torch.roll(tensor, shifts=-N)` and `jnp.roll(arr, -N)`.
+
 ### Exit Codes
 
 - `0` — Verified clean / no errors found

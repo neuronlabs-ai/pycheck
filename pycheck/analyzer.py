@@ -7,7 +7,7 @@ causal confusion, and uncertainty bugs in Python ML scripts.
 import ast
 import sys
 import json
-from typing import List, Tuple
+from typing import List, Tuple, Optional, Set
 
 from pycheck.rules import ALL_RULES, RULES_BY_CODE, AnalysisContext, Diagnostic
 from pycheck.flow import TaintTracker
@@ -105,7 +105,9 @@ def parse_suppressions(source_lines: List[str]) -> dict:
                 suppressions.setdefault(lineno + 1, set()).update(codes)
     return suppressions
 
-def analyze_code(source: str, filepath: str = "<string>") -> Tuple[List[dict], List[str]]:
+def analyze_code(source: str, filepath: str = "<string>",
+                 ignore: Optional[Set[str]] = None,
+                 select: Optional[Set[str]] = None) -> Tuple[List[dict], List[str]]:
     """
     Analyze Python source code for ML safety issues.
     Returns (diagnostics_list, source_lines).
@@ -144,6 +146,10 @@ def analyze_code(source: str, filepath: str = "<string>") -> Tuple[List[dict], L
             seen.add(key)
             line_suppressed = suppressed_map.get(d.line, set())
             if 'ALL' not in line_suppressed and d.code not in line_suppressed:
+                if ignore and d.code in ignore:
+                    continue
+                if select is not None and d.code not in select:
+                    continue
                 unique.append(d)
     
     # Sort by line number
@@ -152,7 +158,9 @@ def analyze_code(source: str, filepath: str = "<string>") -> Tuple[List[dict], L
     return [d.to_dict() for d in unique], source_lines
 
 
-def analyze_file(filepath: str) -> Tuple[List[dict], List[str]]:
+def analyze_file(filepath: str,
+                 ignore: Optional[Set[str]] = None,
+                 select: Optional[Set[str]] = None) -> Tuple[List[dict], List[str]]:
     """
     Analyze a Python (.py) or Jupyter notebook (.ipynb) file for ML safety issues.
     Returns (diagnostics_list, source_lines).
@@ -178,7 +186,7 @@ def analyze_file(filepath: str) -> Tuple[List[dict], List[str]]:
         with open(filepath, 'r', encoding='utf-8') as f:
             source = f.read()
     
-    return analyze_code(source, filepath=filepath)
+    return analyze_code(source, filepath=filepath, ignore=ignore, select=select)
 
 
 def format_output(filepath: str, diagnostics: List[dict], source_lines: List[str],

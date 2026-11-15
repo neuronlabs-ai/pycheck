@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/pycheck-neuron/"><img src="https://img.shields.io/pypi/v/pycheck-neuron?color=blue&label=PyPI" alt="PyPI version"></a>
-  <a href="https://github.com/neuronlabs-ai/pycheck"><img src="https://img.shields.io/badge/rules-33%20active-blueviolet" alt="Rules"></a>
+  <a href="https://github.com/neuronlabs-ai/pycheck"><img src="https://img.shields.io/badge/rules-37%20active-blueviolet" alt="Rules"></a>
   <a href="https://github.com/neuronlabs-ai/pycheck/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
   <img src="https://img.shields.io/badge/dependencies-0-success" alt="Zero Dependencies">
 </p>
@@ -23,14 +23,16 @@ Standard linters (`flake8`, `pylint`, `ruff`) check for syntax, unused imports, 
 
 As a result, quantitative researchers and ML engineers often spend months tuning strategies that produce **artificially inflated backtests** (e.g. 50%+ CAGR or 95% accuracy), only to lose capital when deployed live.
 
-**PyCheck catches these silent errors inside VS Code in real-time — before you run a single backtest.**
+**PyCheck catches these silent errors inside VS Code in real-time across Pandas, Polars, and PyTorch — before you run a single backtest.**
 
 ```python
 # Standard linters see nothing wrong here.
 # PyCheck highlights these with instant red squiggly lines:
 
 df['target'] = df['close'].shift(-1)   # ❌ ERROR[T001]: Future data access
+pl.col('close').shift(n=-1)            # ❌ ERROR[T001]: Polars lookahead leak
 X_scaled = scaler.fit_transform(X)     # ❌ ERROR[T010]: Test data leaks into train
+torch.roll(seq, shifts=-1)             # ❌ ERROR[T019]: Deep learning tensor future rotation
 cv = KFold(n_splits=5, shuffle=True)   # ❌ ERROR[T012]: Shuffles time-series data
 df['enc'] = df.groupby('cat')['y'].transform('mean') # ❌ ERROR[T018]: In-sample self-target leak
 ```

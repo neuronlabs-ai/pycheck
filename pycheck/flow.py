@@ -157,13 +157,47 @@ class TaintTracker:
                                     self.train_vars.add(t_name)
                                 elif sl.id in self.test_vars or any(m in sl.id.lower() for m in self.test_markers):
                                     self.test_vars.add(t_name)
+                    elif isinstance(sl, ast.Compare):
+                        # Detect semantic filtering: df[df['date'] > cutoff] vs df[df['date'] < cutoff]
+                        if len(sl.ops) == 1:
+                            op = sl.ops[0]
+                            temporal_hints = ('date', 'time', 'timestamp', 'year', 'day', 'dt', 'ts', 'cutoff', 'split')
+                            comp_str = ast.dump(sl).lower()
+                            if any(h in comp_str for h in temporal_hints):
+                                for target in stmt.targets:
+                                    t_name = self._get_var_name(target)
+                                    if t_name:
+                                        if isinstance(op, (ast.Gt, ast.GtE)):
+                                            self.test_vars.add(t_name)
+                                            self.train_vars.discard(t_name)
+                                            self.test_contaminated_vars[t_name] = "partition filtered with future condition (date > cutoff)"
+                                        elif isinstance(op, (ast.Lt, ast.LtE)):
+                                            self.train_vars.add(t_name)
+                                            self.test_vars.discard(t_name)
+                                            self.test_contaminated_vars.pop(t_name, None)
+                elif isinstance(stmt.value, ast.Call) and isinstance(stmt.value.func, ast.Attribute) and stmt.value.func.attr == 'query':
+                    if len(stmt.value.args) >= 1 and isinstance(stmt.value.args[0], ast.Constant) and isinstance(stmt.value.args[0].value, str):
+                        q_str = stmt.value.args[0].value.lower()
+                        temporal_hints = ('date', 'time', 'timestamp', 'year', 'day', 'dt', 'ts', 'cutoff', 'split')
+                        if any(h in q_str for h in temporal_hints):
+                            for target in stmt.targets:
+                                t_name = self._get_var_name(target)
+                                if t_name:
+                                    if '>' in q_str:
+                                        self.test_vars.add(t_name)
+                                        self.train_vars.discard(t_name)
+                                        self.test_contaminated_vars[t_name] = "partition filtered via .query() with future condition"
+                                    elif '<' in q_str:
+                                        self.train_vars.add(t_name)
+                                        self.test_vars.discard(t_name)
+                                        self.test_contaminated_vars.pop(t_name, None)
 
                 # 3. Register naming evidence
                 for target in stmt.targets:
                     t_name = self._get_var_name(target)
                     if t_name:
                         t_lower = t_name.lower()
-                        if any(m in t_lower for m in self.train_markers) and t_name not in self.test_contaminated_vars:
+                        if any(m in t_lower for m in self.train_markers) and t_name not in self.test_contaminated_vars and t_name not in self.test_vars:
                             self.train_vars.add(t_name)
                         elif any(m in t_lower for m in self.test_markers):
                             self.test_vars.add(t_name)

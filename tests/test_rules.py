@@ -1134,3 +1134,109 @@ model.fit(X, df['target'])
         code_train_perc = "df['clipped'] = df['x'].clip(upper=np.percentile(train['x'], 99))"
         diags_train, _ = analyze_code(code_train_perc, "test.py")
         assert not [d for d in diags_train if d['code'] == 'T010'], "np.percentile on train data must be clean"
+
+
+class TestModernQuantStackSupport:
+    """Verify lookahead detection across Polars, PyTorch, and JAX time-series pipelines."""
+
+    def test_polars_shift_negative_n_fires_t001(self):
+        code = """
+import polars as pl
+df = pl.read_csv("prices.csv")
+df = df.with_columns(next_close=pl.col("close").shift(n=-1))
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T001' for d in diags)
+
+    def test_polars_pct_change_negative_n_fires_t005(self):
+        code = """
+import polars as pl
+df = pl.read_csv("prices.csv")
+df = df.with_columns(fwd_ret=pl.col("close").pct_change(n=-1))
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T005' for d in diags)
+
+    def test_polars_diff_negative_n_fires_t014(self):
+        code = """
+import polars as pl
+df = pl.read_csv("prices.csv")
+df = df.with_columns(fwd_diff=pl.col("close").diff(n=-1))
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T014' for d in diags)
+
+    def test_polars_backward_fill_fires_t007(self):
+        code = """
+import polars as pl
+df = pl.read_csv("prices.csv")
+df = df.with_columns(filled=pl.col("close").backward_fill())
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T007' for d in diags)
+
+    def test_polars_fill_null_backward_fires_t007(self):
+        code = """
+import polars as pl
+df = pl.read_csv("prices.csv")
+df = df.with_columns(filled=pl.col("close").fill_null(strategy="backward"))
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T007' for d in diags)
+
+    def test_polars_rolling_mean_centered_fires_t009(self):
+        code = """
+import polars as pl
+df = pl.read_csv("prices.csv")
+df = df.with_columns(centered=pl.col("close").rolling_mean(window_size=10, center=True))
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T009' for d in diags)
+
+    def test_polars_join_asof_forward_fires_t016(self):
+        code = """
+import polars as pl
+trades = pl.read_csv("trades.csv")
+quotes = pl.read_csv("quotes.csv")
+merged = trades.join_asof(quotes, on="timestamp", strategy="forward")
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T016' for d in diags)
+
+    def test_torch_roll_negative_fires_t019(self):
+        code = """
+import torch
+seq = torch.randn(100, 10)
+future = torch.roll(seq, -1, dims=0)
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T019' for d in diags)
+
+    def test_torch_roll_keyword_shifts_negative_fires_t019(self):
+        code = """
+import torch
+seq = torch.randn(100, 10)
+future = torch.roll(seq, shifts=-1, dims=0)
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T019' for d in diags)
+
+    def test_jax_roll_negative_fires_t019(self):
+        code = """
+import jax.numpy as jnp
+arr = jnp.arange(100)
+fwd = jnp.roll(arr, -1)
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T019' for d in diags)
+
+    def test_sharpe_ratio_calculation_is_exempt_from_t010(self):
+        code = """
+import numpy as np
+daily_pnls = [10.0, -5.0, 15.0, -2.0]
+sharpe = (np.mean(daily_pnls) / np.std(daily_pnls)) * np.sqrt(252)
+"""
+        diags, _ = analyze_code(code)
+        assert not any(d['code'] == 'T010' for d in diags), "Sharpe ratio formula must not be flagged as T010"
+
+

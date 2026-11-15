@@ -5,21 +5,31 @@ import hashlib
 from pycheck.analyzer import analyze_file, format_output
 from pycheck.rules import ALL_RULES
 from pycheck.audit import generate_proof_of_causality_certificate, format_certificate_text
+from pycheck.config import load_config
 
 
 def main():
     args = sys.argv[1:]
+
+    if '--version' in args or '-V' in args:
+        from pycheck import __version__
+        print(f"pycheck {__version__}")
+        sys.exit(0)
     
     if not args or '--help' in args or '-h' in args:
         print("PyCheck — NEURON ML Safety Analyzer")
         print(f"  {len(ALL_RULES)} rules for temporal leaks, causal confusion, and uncertainty bugs\n")
         print("Usage: pycheck <path> [options]\n")
         print("Options:")
+        print("  --version, -V        Show version and exit")
         print("  --json               Output diagnostics as JSON")
         print("  --gitlab             Output diagnostics in GitLab Code Quality JSON format")
         print("  --audit, -a          Generate a verifiable Proof-of-Causality Audit Certificate")
         print("                       Exit codes: 0 = verified pass, 1 = leakage detected, 3 = unverifiable (dynamic code or unscanned imports)")
         print("  -o, --output <file>  Write JSON / GitLab report directly to specified file")
+        print("  -c, --config <file>  Path to configuration file (.pycheck.toml or pyproject.toml)")
+        print("  --ignore <codes>     Comma-separated rule codes to ignore (e.g. C001,U002)")
+        print("  --select <codes>     Comma-separated rule codes to exclusively run (e.g. T001,T010)")
         print("  --info               Include info-level diagnostics")
         print("  --quiet              Only show errors (no warnings)")
         print("  --list               List all available rules")
@@ -37,8 +47,6 @@ def main():
         print()
         sys.exit(0)
     
-    show_info = '--info' in args
-    is_quiet = '--quiet' in args
     is_json = '--json' in args
     is_gitlab = '--gitlab' in args
     is_audit = '--audit' in args or '-a' in args or (len(args) > 0 and args[0] == 'audit')
@@ -53,6 +61,28 @@ def main():
         if idx + 1 < len(args):
             output_file = args[idx + 1]
 
+    cli_config = None
+    if '--config' in args:
+        idx = args.index('--config')
+        if idx + 1 < len(args):
+            cli_config = args[idx + 1]
+    elif '-c' in args:
+        idx = args.index('-c')
+        if idx + 1 < len(args):
+            cli_config = args[idx + 1]
+
+    cli_ignore = set()
+    if '--ignore' in args:
+        idx = args.index('--ignore')
+        if idx + 1 < len(args):
+            cli_ignore = {c.strip().upper() for c in args[idx + 1].split(',') if c.strip()}
+
+    cli_select = None
+    if '--select' in args:
+        idx = args.index('--select')
+        if idx + 1 < len(args):
+            cli_select = {c.strip().upper() for c in args[idx + 1].split(',') if c.strip()}
+
     # Get target path (first non-flag argument not consumed by an option)
     filepath = None
     skip_next = False
@@ -60,7 +90,7 @@ def main():
         if skip_next:
             skip_next = False
             continue
-        if a in ('--output', '-o'):
+        if a in ('--output', '-o', '--config', '-c', '--ignore', '--select'):
             skip_next = True
             continue
         if a == 'audit':
@@ -76,6 +106,21 @@ def main():
         print(f"Error: Path not found: {filepath}")
         sys.exit(1)
 
+    abs_path = os.path.abspath(filepath)
+    # Prevent accidental recursive scan of entire root filesystem
+    if abs_path in ('/', 'C:\\', 'c:\\', 'D:\\', 'd:\\'):
+        print(f"Error: Refusing to scan root filesystem '{filepath}'. Please specify a project directory or file.")
+        sys.exit(1)
+
+    # Load configuration
+    cfg = load_config(filepath, explicit_config_path=cli_config)
+    if cli_ignore:
+        cfg.ignore.update(cli_ignore)
+    if cli_select is not None:
+        cfg.select = cli_select
+    show_info = '--info' in args or cfg.show_info
+    is_quiet = '--quiet' in args or cfg.quiet
+
     # Collect target files
     files_to_scan = []
     if os.path.isdir(filepath):
@@ -88,8 +133,28 @@ def main():
     else:
         files_to_scan = [filepath]
 
+    if cfg.exclude:
+        filtered = []
+        for f in files_to_scan:
+            rel = os.path.relpath(f, filepath).replace('\\', '/')
+            if not any(ex in rel or rel.startswith(ex.rstrip('/')) for ex in cfg.exclude):
+                filtered.append(f)
+        files_to_scan = filtered
+
     if not files_to_scan:
-        if not is_json and not is_gitlab:
+        if is_json:
+            if output_file:
+                with open(output_file, 'w', encoding='utf-8') as f:
+                    f.write("{}\n")
+            else:
+                print("{}")
+        elif is_gitlab:
+            if output_file:
+                with open(output_file, 'w', encoding='utf-8') as f:
+                    f.write("[]\n")
+            else:
+                print("[]")
+        else:
             print(f"No Python (.py) or notebook (.ipynb) files found in {filepath}")
         sys.exit(0)
 
@@ -102,7 +167,7 @@ def main():
 
     for f_path in files_to_scan:
         try:
-            diagnostics, source_lines = analyze_file(f_path)
+            diagnostics, source_lines = analyze_file(f_path, ignore=cfg.ignore, select=cfg.select)
         except SyntaxError as e:
             if not is_json and (not is_gitlab or output_file):
                 print(f"Syntax error in {f_path}: {e}")

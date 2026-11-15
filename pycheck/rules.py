@@ -74,10 +74,12 @@ class Rule:
 
         temporal_call_methods = {
             'rolling', 'expanding', 'shift', 'pct_change', 'diff',
-            'resample', 'merge_asof', 'to_datetime', 'date_range'
+            'resample', 'merge_asof', 'to_datetime', 'date_range',
+            'join_asof', 'backward_fill', 'rolling_mean', 'rolling_std'
         }
         temporal_call_names = {'timeseriessplit', 'to_datetime', 'date_range',
-                               'fromisoformat', 'strptime', 'strftime'}
+                               'fromisoformat', 'strptime', 'strftime',
+                               'join_asof', 'backward_fill'}
         temporal_columns = {
             'date', 'datetime', 'timestamp', 'time', 'day', 'dt',
             'close', 'open', 'high', 'low', 'volume', 'vwap', 'ohlc',
@@ -292,6 +294,18 @@ class T001_ShiftNegative(Rule):
                                 f"Manual lead via np.append(arr[{arg0.slice.lower.value}:], nan) accesses future values",
                                 "Use backward lag features .shift(1)")]
 
+        # B18: index-offset lead via .set_index(key - k)
+        if isinstance(node.func, ast.Attribute) and node.func.attr == 'set_index':
+            if len(node.args) >= 1:
+                arg = node.args[0]
+                if isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Sub):
+                    if isinstance(arg.right, ast.Constant) and isinstance(arg.right.value, (int, float)) and arg.right.value > 0:
+                        val = arg.right.value
+                        return [Diagnostic(
+                            node.lineno, node.col_offset, self.severity, self.code,
+                            f".set_index(key - {val}) shifts lookup keys to access future records {val} steps ahead (lookahead bias)",
+                            "Use .shift(1) for past lookups or avoid backward index arithmetic on lookup/merge keys")]
+
         if not (is_shift or is_getattr_shift or is_alias_shift):
             return []
         results = []
@@ -308,15 +322,15 @@ class T001_ShiftNegative(Rule):
                 # Taint the assignment target
                 self._taint_parent(node, ctx, f"shift(-{val}) future data")
         for kw in node.keywords:
-            if kw.arg == 'periods':
+            if kw.arg in ('periods', 'n'):
                 val = self._get_negative_value(kw.value, ctx)
                 if val is not None and val > 0:
                     if self._is_target_construction(node):
                         return []
                     results.append(Diagnostic(
                         node.lineno, node.col_offset, self.severity, self.code,
-                        f".shift(periods=-{val}) accesses data {val} rows INTO THE FUTURE",
-                        f"Use .shift(periods={val}) to access past data instead"))
+                        f".shift({kw.arg}=-{val}) accesses data {val} rows INTO THE FUTURE",
+                        f"Use .shift({kw.arg}={val}) to access past data instead"))
         return results
 
     def _get_negative_value(self, arg, ctx=None):
@@ -493,20 +507,20 @@ class T005_PctChangeNegative(Rule):
                     node.lineno, node.col_offset, self.severity, self.code,
                     f"pct_change({int(arg.value)}) accesses future data",
                     "Use positive periods to look backwards in time")]
-        # Also check keyword arg: pct_change(periods=-1)
+        # Also check keyword arg: pct_change(periods=-1) or Polars pct_change(n=-1)
         for kw in node.keywords:
-            if kw.arg == 'periods':
+            if kw.arg in ('periods', 'n'):
                 if isinstance(kw.value, ast.UnaryOp) and isinstance(kw.value.op, ast.USub):
                     if isinstance(kw.value.operand, ast.Constant):
                         val = kw.value.operand.value
                         return [Diagnostic(
                             node.lineno, node.col_offset, self.severity, self.code,
-                            f"pct_change(periods=-{val}) accesses future data",
+                            f"pct_change({kw.arg}=-{val}) accesses future data",
                             "Use positive periods to look backwards in time")]
                 if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (int, float)) and kw.value.value < 0:
                     return [Diagnostic(
                         node.lineno, node.col_offset, self.severity, self.code,
-                        f"pct_change(periods={int(kw.value.value)}) accesses future data",
+                        f"pct_change({kw.arg}={int(kw.value.value)}) accesses future data",
                         "Use positive periods to look backwards in time")]
                 # Resolve variable reference
                 if isinstance(kw.value, ast.Name) and ctx is not None and hasattr(ctx, 'constants'):
@@ -514,7 +528,7 @@ class T005_PctChangeNegative(Rule):
                     if val is not None and isinstance(val, (int, float)) and val < 0:
                         return [Diagnostic(
                             node.lineno, node.col_offset, self.severity, self.code,
-                            f"pct_change(periods={int(val)}) accesses future data",
+                            f"pct_change({kw.arg}={int(val)}) accesses future data",
                             "Use positive periods to look backwards in time")]
         return []
 
@@ -589,7 +603,7 @@ class T007_BackfillLeak(Rule):
     def check_node(self, node, ctx):
         if not isinstance(node, ast.Call):
             return []
-        if isinstance(node.func, ast.Attribute) and node.func.attr in ('fillna', 'bfill', 'backfill', 'ffill'):
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ('fillna', 'bfill', 'backfill', 'ffill', 'backward_fill', 'fill_null'):
             # B14: ffill on reversed frame is equivalent to bfill
             if node.func.attr == 'ffill':
                 for child in ast.walk(node.func.value):
@@ -599,11 +613,11 @@ class T007_BackfillLeak(Rule):
                             ".ffill() on reversed slice [::-1] is equivalent to .bfill() and fills with FUTURE data",
                             "Use forward fill on chronological data")]
 
-            if node.func.attr in ('bfill', 'backfill'):
+            if node.func.attr in ('bfill', 'backfill', 'backward_fill'):
                 return [Diagnostic(
                     node.lineno, node.col_offset, self.severity, self.code,
                     f".{node.func.attr}() fills missing values with FUTURE data",
-                    "Use .ffill() (forward fill) or .fillna(0) instead")]
+                    "Use forward fill (e.g. .ffill() or .forward_fill()) or .fillna(0) instead")]
             # Check fillna(method='bfill') or fillna(method='backfill')
             for kw in node.keywords:
                 if kw.arg == 'method' and isinstance(kw.value, ast.Constant):
@@ -612,6 +626,19 @@ class T007_BackfillLeak(Rule):
                             node.lineno, node.col_offset, self.severity, self.code,
                             f".fillna(method='{kw.value.value}') fills missing values with FUTURE data",
                             "Use .fillna(method='ffill') or .fillna(0) instead")]
+                # Polars fill_null(strategy='backward')
+                if kw.arg == 'strategy' and isinstance(kw.value, ast.Constant):
+                    if kw.value.value in ('backward', 'bfill'):
+                        return [Diagnostic(
+                            node.lineno, node.col_offset, self.severity, self.code,
+                            f".{node.func.attr}(strategy='{kw.value.value}') fills missing values with FUTURE data",
+                            "Use strategy='forward' or fill with a constant value instead")]
+            for arg in node.args:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in ('backward', 'bfill'):
+                    return [Diagnostic(
+                        node.lineno, node.col_offset, self.severity, self.code,
+                        f".{node.func.attr}('{arg.value}') fills missing values with FUTURE data",
+                        "Use strategy='forward' or fill with a constant value instead")]
         return []
 
 
@@ -652,13 +679,13 @@ class T009_CenteredRolling(Rule):
     def check_node(self, node, ctx):
         if not isinstance(node, ast.Call):
             return []
-        if isinstance(node.func, ast.Attribute) and node.func.attr == 'rolling':
+        if isinstance(node.func, ast.Attribute) and (node.func.attr == 'rolling' or node.func.attr.startswith('rolling_')):
             for kw in node.keywords:
                 if kw.arg == 'center' and isinstance(kw.value, ast.Constant) and kw.value.value is True:
                     return [Diagnostic(
                         node.lineno, node.col_offset, self.severity, self.code,
-                        ".rolling(center=True) uses future data on both sides of the window",
-                        "Use .rolling(center=False) for causal (backward-looking) windows")]
+                        f".{node.func.attr}(center=True) uses future data on both sides of the window",
+                        f"Use .{node.func.attr}(center=False) for causal (backward-looking) windows")]
         return []
 
 
@@ -758,6 +785,40 @@ class T010_FitBeforeSplit(Rule):
             return self._is_train_data(node.value, ctx)
         return False
 
+    def _is_performance_metric(self, node):
+        """Check if this division (mean/std) is part of a portfolio performance metric
+        (e.g., Sharpe, Sortino, Information Ratio) rather than an ML feature standardizer."""
+        cur = node
+        metric_markers = {'sharpe', 'sortino', 'information_ratio', 'info_ratio', 'treynor', 'calmar', 'omega', 'pnl', 'returns'}
+        while cur is not None:
+            p = getattr(cur, 'parent', None)
+            if p is None:
+                break
+            # 1. Multiplied by annualization factor (sqrt(252), sqrt(365), 252**0.5, etc.)
+            if isinstance(p, ast.BinOp) and isinstance(p.op, ast.Mult):
+                dumped = ast.dump(p).lower()
+                if any(k in dumped for k in ('252', '365', 'sqrt', 'annualize', 'annualized', 'sharpe', 'sortino')):
+                    return True
+            # 2. Assigned to a metric variable (e.g. sharpe = ..., res['sharpe'] = ...)
+            if isinstance(p, ast.Assign):
+                for tgt in p.targets:
+                    if isinstance(tgt, ast.Name):
+                        tgt_lower = tgt.id.lower()
+                        if any(m in tgt_lower for m in metric_markers):
+                            return True
+                    elif isinstance(tgt, ast.Subscript) and isinstance(tgt.slice, ast.Constant):
+                        if isinstance(tgt.slice.value, str):
+                            slice_lower = tgt.slice.value.lower()
+                            if any(m in slice_lower for m in metric_markers):
+                                return True
+            # 3. Inside a function explicitly calculating metrics
+            if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                f_lower = p.name.lower()
+                if any(m in f_lower for m in ('sharpe', 'sortino')):
+                    return True
+            cur = p
+        return False
+
     def check_node(self, node, ctx):
         if not isinstance(node, ast.Call):
             return []
@@ -779,6 +840,8 @@ class T010_FitBeforeSplit(Rule):
                 if parent is not None and isinstance(parent, ast.BinOp):
                     # Z-score / variance scaling: / std()
                     if isinstance(parent.op, ast.Div) and node.func.attr in ('std', 'var'):
+                        if self._is_performance_metric(node):
+                            return []
                         return [Diagnostic(
                             node.lineno, node.col_offset, self.severity, self.code,
                             "Manual full-sample z-score (.std() / .mean()) computed on un-split dataset leaks test statistics",
@@ -1078,13 +1141,13 @@ class T014_DiffNegative(Rule):
                     f".diff(-{val}) computes difference using future data",
                     f"Use .diff({val}) to compute backward differences"))
         for kw in node.keywords:
-            if kw.arg == 'periods':
+            if kw.arg in ('periods', 'n'):
                 val = self._get_negative_value(kw.value, ctx)
                 if val is not None and val > 0:
                     results.append(Diagnostic(
                         node.lineno, node.col_offset, self.severity, self.code,
-                        f".diff(periods=-{val}) computes difference using future data",
-                        f"Use .diff(periods={val}) to compute backward differences"))
+                        f".diff({kw.arg}=-{val}) computes difference using future data",
+                        f"Use .diff({kw.arg}={val}) to compute backward differences"))
         return results
 
 
@@ -1122,23 +1185,26 @@ class T016_MergeAsofDirection(Rule):
         if not isinstance(node, ast.Call):
             return []
         is_merge_asof = False
-        if isinstance(node.func, ast.Attribute) and node.func.attr == 'merge_asof':
+        call_name = 'merge_asof'
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ('merge_asof', 'join_asof'):
             is_merge_asof = True
-        elif isinstance(node.func, ast.Name) and node.func.id == 'merge_asof':
+            call_name = node.func.attr
+        elif isinstance(node.func, ast.Name) and node.func.id in ('merge_asof', 'join_asof'):
             is_merge_asof = True
+            call_name = node.func.id
         
         if not is_merge_asof:
             return []
         
         for kw in node.keywords:
-            if kw.arg == 'direction':
+            if kw.arg in ('direction', 'strategy'):
                 if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
                     val = kw.value.value.lower()
                     if val in ('nearest', 'forward'):
                         return [Diagnostic(
                             node.lineno, node.col_offset, self.severity, self.code,
-                            f"pd.merge_asof() with direction='{kw.value.value}' matches future timestamps (lookahead bias)",
-                            "Use direction='backward' for point-in-time causal event joins")]
+                            f"{call_name}() with {kw.arg}='{kw.value.value}' matches future timestamps (lookahead bias)",
+                            f"Use {kw.arg}='backward' for point-in-time causal event joins")]
         return []
 
 
@@ -1336,25 +1402,31 @@ class T019_NpRollNegative(Rule):
     def check_node(self, node, ctx):
         if not isinstance(node, ast.Call):
             return []
-        # Detect np.roll(arr, -N) or numpy.roll(arr, -N)
+        # Detect np.roll(arr, -N), numpy.roll(arr, -N), torch.roll(arr, -N), jnp.roll(arr, -N)
         if isinstance(node.func, ast.Attribute) and node.func.attr == 'roll':
             obj = node.func.value
-            if isinstance(obj, ast.Name) and obj.id in ('np', 'numpy'):
+            caller_name = ""
+            if isinstance(obj, ast.Name):
+                caller_name = obj.id
+            elif isinstance(obj, ast.Attribute) and isinstance(obj.value, ast.Name) and obj.value.id == 'jax':
+                caller_name = f"jax.{obj.attr}"
+            
+            if caller_name in ('np', 'numpy', 'torch', 'jnp', 'jax', 'jax.numpy'):
                 if len(node.args) >= 2:
                     val = self._get_negative_value(node.args[1], ctx)
                     if val is not None and val > 0:
                         return [Diagnostic(
                             node.lineno, node.col_offset, self.severity, self.code,
-                            f"np.roll(array, -{val}) rotates data {val} positions from the FUTURE (no NaN boundary)",
+                            f"{caller_name}.roll(array, -{val}) rotates data {val} positions from the FUTURE (no NaN boundary)",
                             f"Use pd.Series.shift({val}) which inserts NaN at boundaries, or slice manually")]
-                # Also check keyword: shift=... (numpy uses 'shift' param)
+                # Also check keyword: shift=... (numpy) or shifts=... (torch)
                 for kw in node.keywords:
-                    if kw.arg == 'shift':
+                    if kw.arg in ('shift', 'shifts'):
                         val = self._get_negative_value(kw.value, ctx)
                         if val is not None and val > 0:
                             return [Diagnostic(
                                 node.lineno, node.col_offset, self.severity, self.code,
-                                f"np.roll(shift=-{val}) rotates data {val} positions from the FUTURE (no NaN boundary)",
+                                f"{caller_name}.roll({kw.arg}=-{val}) rotates data {val} positions from the FUTURE (no NaN boundary)",
                                 f"Use pd.Series.shift({val}) which inserts NaN at boundaries")]
         return []
 

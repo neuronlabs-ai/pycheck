@@ -80,11 +80,19 @@ function analyzeDocument(document: vscode.TextDocument) {
 
     const pythonPath = config.get<string>('pythonPath', 'python');
     const showInfo = config.get<boolean>('showInfo', false);
+    const ignoreRules = config.get<string>('ignore', '').trim();
+    const selectRules = config.get<string>('select', '').trim();
     const filePath = document.uri.fsPath;
 
     const args = ['-m', 'pycheck', filePath, '--json'];
     if (showInfo) {
         args.push('--info');
+    }
+    if (ignoreRules) {
+        args.push('--ignore', ignoreRules);
+    }
+    if (selectRules) {
+        args.push('--select', selectRules);
     }
 
     const options: cp.ExecFileOptions = {
