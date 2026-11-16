@@ -121,7 +121,7 @@ def analyze_code(source: str, filepath: str = "<string>",
     
     # Phase 1: Data flow taint & provenance analysis
     tracker = TaintTracker()
-    flow_diagnostics = tracker.analyze(tree, source_lines)
+    flow_diagnostics = tracker.analyze(tree, source_lines, filepath=filepath)
     
     # Phase 2: Rule-based AST analysis (with provenance populated in ctx)
     analyzer = PyCheckAnalyzer(source_lines, filepath)

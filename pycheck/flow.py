@@ -5,6 +5,7 @@ to detect when future-tainted data reaches training/prediction sinks.
 """
 
 import ast
+import os
 from typing import Dict, Set, List, Optional, Tuple
 from pycheck.rules import Diagnostic
 
@@ -43,11 +44,13 @@ class TaintTracker:
         self.test_contaminated_vars: Dict[str, str] = {}
         self.aliases: Dict[str, str] = {}
         self.functions: Dict[str, ast.FunctionDef] = {}
+        self.filepath: str = "<string>"
         self.train_markers = ('_train', 'train_', 'x_train', 'y_train', 'x_tr', 'y_tr', '_trn', 'trn_', 'train_df', 'train_data', 'train_set')
         self.test_markers = ('_test', 'test_', 'x_test', 'y_test', 'x_val', 'y_val', '_val', 'val_', '_eval', 'eval_', 'holdout', 'validation', 'test_df', 'test_data', 'test_set')
     
-    def analyze(self, tree: ast.AST, source_lines: List[str]) -> List[Diagnostic]:
+    def analyze(self, tree: ast.AST, source_lines: List[str], filepath: str = "<string>") -> List[Diagnostic]:
         """Run taint and provenance analysis on a full AST."""
+        self.filepath = filepath
         self.tainted_vars.clear()
         self.diagnostics.clear()
         self.constants.clear()
@@ -102,9 +105,67 @@ class TaintTracker:
                 return True
         return False
 
+    def _index_imported_functions(self, tree: ast.AST, base_dir: str):
+        """Discover and index FunctionDefs from locally imported modules."""
+        candidate_dirs = [base_dir]
+        src_dir = os.path.join(base_dir, "src")
+        if os.path.isdir(src_dir):
+            candidate_dirs.append(src_dir)
+        parent_dir = os.path.dirname(base_dir)
+        if parent_dir and parent_dir != base_dir and not parent_dir.endswith((':\\', ':/')):
+            candidate_dirs.append(parent_dir)
+
+        for n in ast.walk(tree):
+            targets = []
+            if isinstance(n, ast.Import):
+                for alias in n.names:
+                    parts = alias.name.split('.')
+                    targets.append((alias.name, parts, None))
+            elif isinstance(n, ast.ImportFrom):
+                if n.level and n.level > 0:
+                    cur = base_dir
+                    for _ in range(n.level - 1):
+                        cur = os.path.dirname(cur)
+                    if n.module:
+                        parts = n.module.split('.')
+                        for alias in n.names:
+                            targets.append((alias.name, parts, alias.name))
+                    else:
+                        for alias in n.names:
+                            targets.append((alias.name, [alias.name], None))
+                elif n.module:
+                    parts = n.module.split('.')
+                    for alias in n.names:
+                        targets.append((alias.name, parts, alias.name))
+                        targets.append((alias.name, parts + [alias.name], None))
+
+            for alias_name, parts, specific_fn in targets:
+                for c_dir in candidate_dirs:
+                    rel_base = os.path.join(c_dir, *parts)
+                    candidates_paths = [rel_base + ".py", os.path.join(rel_base, "__init__.py")]
+                    for py_p in candidates_paths:
+                        if os.path.isfile(py_p):
+                            try:
+                                with open(py_p, encoding='utf-8', errors='ignore') as fp:
+                                    mod_ast = ast.parse(fp.read(), filename=py_p)
+                                mod_name = parts[-1]
+                                for node in ast.walk(mod_ast):
+                                    if isinstance(node, ast.FunctionDef):
+                                        if specific_fn is None or node.name == specific_fn:
+                                            self.functions[node.name] = node
+                                            self.functions[f"{mod_name}.{node.name}"] = node
+                                            if specific_fn and alias_name and alias_name != node.name:
+                                                self.functions[alias_name] = node
+                            except Exception:
+                                pass
+
     def _collect_taints(self, tree: ast.AST):
         """Pass 1: Walk the AST, index helper functions, track taint and provenance."""
-        # Index helper functions defined in the AST
+        # Index helper functions from locally imported modules
+        if self.filepath and self.filepath != "<string>" and os.path.isfile(self.filepath):
+            self._index_imported_functions(tree, os.path.dirname(os.path.abspath(self.filepath)))
+
+        # Index helper functions defined in the current AST
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef):
                 self.functions[node.name] = node
@@ -424,8 +485,45 @@ class TaintTracker:
                 if method not in non_taint_methods:
                     return obj_taint
         
+        func_name = None
         if isinstance(node.func, ast.Name):
-            # Check if calling a function with tainted arguments
+            func_name = node.func.id
+        elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            func_name = f"{node.func.value.id}.{node.func.attr}"
+
+        if func_name and func_name in self.functions:
+            f_def = self.functions[func_name]
+            param_names = [a.arg for a in f_def.args.args]
+            tainted_args = []
+            for idx, arg in enumerate(node.args):
+                arg_t = self._expr_taint(arg)
+                if arg_t:
+                    p_name = param_names[idx] if idx < len(param_names) else f"arg{idx}"
+                    tainted_args.append((p_name, arg_t))
+            for kw in node.keywords:
+                kw_t = self._expr_taint(kw.value)
+                if kw_t and kw.arg:
+                    tainted_args.append((kw.arg, kw_t))
+
+            # 1. If arguments are tainted, check if return uses that parameter
+            if tainted_args:
+                ret_nodes = [n for n in ast.walk(f_def) if isinstance(n, ast.Return) and n.value is not None]
+                for p_name, arg_t in tainted_args:
+                    for ret in ret_nodes:
+                        ret_names = {n.id for n in ast.walk(ret.value) if isinstance(n, ast.Name)}
+                        if p_name in ret_names:
+                            return f"'{func_name}()' propagating tainted parameter '{p_name}' ({arg_t})"
+                p_name, arg_t = tainted_args[0]
+                return f"'{func_name}()' called with tainted input ({arg_t})"
+
+            # 2. Check if the function return statement itself produces future taint!
+            ret_nodes = [n for n in ast.walk(f_def) if isinstance(n, ast.Return) and n.value is not None]
+            for ret in ret_nodes:
+                ret_taint = self._expr_taint(ret.value)
+                if ret_taint:
+                    return f"'{func_name}()' returns future-tainted data ({ret_taint})"
+        elif isinstance(node.func, ast.Name):
+            # Check if calling an unknown function with tainted arguments
             for arg in node.args:
                 arg_taint = self._expr_taint(arg)
                 if arg_taint:
@@ -594,10 +692,14 @@ class TaintTracker:
                         if arg_reason:
                             return f".{method}() with {arg_reason}"
             
-            # Helper functions defined in this module
+            # Helper functions defined in this module or imported from local modules
+            func_name = None
             if isinstance(expr.func, ast.Name):
                 func_name = expr.func.id
-                if func_name in self.functions:
+            elif isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name):
+                func_name = f"{expr.func.value.id}.{expr.func.attr}"
+
+            if func_name and func_name in self.functions:
                     f_def = self.functions[func_name]
                     param_names = [a.arg for a in f_def.args.args]
                     contaminated_params = []

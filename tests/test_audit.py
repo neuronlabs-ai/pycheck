@@ -47,3 +47,68 @@ def test_audit_certificate_leaks_detected():
     
     text = format_certificate_text(cert)
     assert "[AUDIT FAILED]" in text
+
+
+def test_find_unscanned_local_imports(tmp_path):
+    from pycheck.audit import find_unscanned_local_imports
+
+    pkg_dir = tmp_path / "my_project"
+    pkg_dir.mkdir()
+    
+    feat_py = pkg_dir / "features.py"
+    feat_py.write_text("def make_feat(): return 1\n", encoding="utf-8")
+    
+    sub_dir = pkg_dir / "models"
+    sub_dir.mkdir()
+    backtest_py = sub_dir / "backtest.py"
+    backtest_py.write_text("def run(): return 2\n", encoding="utf-8")
+    
+    train_py = pkg_dir / "train.py"
+    train_py.write_text("""
+import pandas as pd
+import numpy as np
+import features
+from models import backtest
+
+x = features.make_feat()
+y = backtest.run()
+""", encoding="utf-8")
+
+    # When only train.py is scanned
+    unscanned = find_unscanned_local_imports([str(train_py)], str(pkg_dir))
+    assert "features.py" in unscanned
+    assert "models/backtest.py" in unscanned or "models" in unscanned
+
+    # When all are scanned
+    unscanned_all = find_unscanned_local_imports([str(train_py), str(feat_py), str(backtest_py)], str(pkg_dir))
+    assert unscanned_all == []
+
+
+def test_find_unscanned_relative_imports(tmp_path):
+    from pycheck.audit import find_unscanned_local_imports
+
+    pkg_dir = tmp_path / "quant_lib"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+    
+    util_py = pkg_dir / "utils.py"
+    util_py.write_text("def helper(): pass\n", encoding="utf-8")
+    
+    sub = pkg_dir / "strategies"
+    sub.mkdir()
+    (sub / "__init__.py").write_text("", encoding="utf-8")
+    strat_py = sub / "alpha.py"
+    strat_py.write_text("""
+from ..utils import helper
+from . import alpha
+""", encoding="utf-8")
+
+    # Scanning only alpha.py
+    unscanned = find_unscanned_local_imports([str(strat_py)], str(pkg_dir))
+    assert any("utils.py" in u for u in unscanned)
+
+    # Scanning everything
+    all_files = [str(pkg_dir / "__init__.py"), str(util_py), str(sub / "__init__.py"), str(strat_py)]
+    unscanned_all = find_unscanned_local_imports(all_files, str(pkg_dir))
+    assert unscanned_all == []
+

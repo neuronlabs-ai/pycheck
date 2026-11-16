@@ -114,9 +114,15 @@ def find_opaque_constructs(tree: ast.AST) -> List[str]:
 
 def find_unscanned_local_imports(scanned_files: List[str], base_target: str) -> List[str]:
     """Identify local imported files/modules that were not included in the scanned files list."""
-    scanned_abs = {os.path.abspath(f) for f in scanned_files}
+    scanned_abs = {os.path.normcase(os.path.abspath(f)) for f in scanned_files}
     base_dir = base_target if os.path.isdir(base_target) else os.path.dirname(os.path.abspath(base_target)) or "."
+    base_dir_abs = os.path.abspath(base_dir)
     unscanned = set()
+
+    candidate_roots = [base_dir_abs]
+    src_dir = os.path.join(base_dir_abs, "src")
+    if os.path.isdir(src_dir):
+        candidate_roots.append(src_dir)
 
     for f in scanned_files:
         if not os.path.isfile(f) or not f.endswith(('.py', '.ipynb')):
@@ -127,14 +133,14 @@ def find_unscanned_local_imports(scanned_files: List[str], base_target: str) -> 
             continue
 
         f_dir = os.path.dirname(os.path.abspath(f))
+        search_dirs = list(dict.fromkeys([f_dir] + candidate_roots))
+
         for n in ast.walk(tree):
-            candidates = []
+            import_targets = []
             if isinstance(n, ast.Import):
                 for alias in n.names:
                     parts = alias.name.split('.')
-                    candidates.append((f_dir, parts))
-                    if base_dir != f_dir:
-                        candidates.append((base_dir, parts))
+                    import_targets.append(parts)
             elif isinstance(n, ast.ImportFrom):
                 if n.level and n.level > 0:
                     cur = f_dir
@@ -142,28 +148,50 @@ def find_unscanned_local_imports(scanned_files: List[str], base_target: str) -> 
                         cur = os.path.dirname(cur)
                     if n.module:
                         parts = n.module.split('.')
-                        candidates.append((cur, parts))
+                        import_targets.append(parts)
+                        for alias in n.names:
+                            import_targets.append(parts + [alias.name])
                     else:
                         for alias in n.names:
-                            candidates.append((cur, [alias.name]))
+                            import_targets.append([alias.name])
+                    search_dirs_for_node = [cur]
                 elif n.module:
                     parts = n.module.split('.')
-                    candidates.append((f_dir, parts))
-                    if base_dir != f_dir:
-                        candidates.append((base_dir, parts))
+                    import_targets.append(parts)
+                    for alias in n.names:
+                        import_targets.append(parts + [alias.name])
+                    search_dirs_for_node = search_dirs
+                else:
+                    search_dirs_for_node = search_dirs
 
-            for search_dir, parts in candidates:
-                rel_path = os.path.join(search_dir, *parts)
-                py_file = rel_path + ".py"
-                init_file = os.path.join(rel_path, "__init__.py")
-                if os.path.isfile(py_file):
-                    target_abs = os.path.abspath(py_file)
-                    if target_abs not in scanned_abs:
-                        unscanned.add(os.path.relpath(target_abs, base_dir))
-                elif os.path.isfile(init_file):
-                    target_abs = os.path.abspath(init_file)
-                    if target_abs not in scanned_abs:
-                        unscanned.add(os.path.relpath(os.path.dirname(target_abs), base_dir))
+                for s_dir in search_dirs_for_node:
+                    for parts in import_targets:
+                        rel_path = os.path.join(s_dir, *parts)
+                        py_file = rel_path + ".py"
+                        init_file = os.path.join(rel_path, "__init__.py")
+                        if os.path.isfile(py_file):
+                            target_abs = os.path.abspath(py_file)
+                            if os.path.normcase(target_abs) not in scanned_abs:
+                                unscanned.add(os.path.relpath(target_abs, base_dir_abs).replace('\\', '/'))
+                        elif os.path.isfile(init_file):
+                            target_abs = os.path.abspath(init_file)
+                            if os.path.normcase(target_abs) not in scanned_abs:
+                                unscanned.add(os.path.relpath(os.path.dirname(target_abs), base_dir_abs).replace('\\', '/'))
+                continue
+
+            for s_dir in search_dirs:
+                for parts in import_targets:
+                    rel_path = os.path.join(s_dir, *parts)
+                    py_file = rel_path + ".py"
+                    init_file = os.path.join(rel_path, "__init__.py")
+                    if os.path.isfile(py_file):
+                        target_abs = os.path.abspath(py_file)
+                        if os.path.normcase(target_abs) not in scanned_abs:
+                            unscanned.add(os.path.relpath(target_abs, base_dir_abs).replace('\\', '/'))
+                    elif os.path.isfile(init_file):
+                        target_abs = os.path.abspath(init_file)
+                        if os.path.normcase(target_abs) not in scanned_abs:
+                            unscanned.add(os.path.relpath(os.path.dirname(target_abs), base_dir_abs).replace('\\', '/'))
 
     return sorted(list(unscanned))
 
@@ -206,12 +234,16 @@ def generate_proof_of_causality_certificate(
         if os.path.isfile(target_path):
             files_to_check.append(target_path)
         elif os.path.isdir(target_path):
-            ignored_dirs = {'.git', '__pycache__', '.pytest_cache', 'tests', 'test', 'pycheck'}
-            for root, dirs, files in os.walk(target_path):
-                dirs[:] = [d for d in dirs if d not in ignored_dirs and not d.startswith('.')]
-                for f in files:
-                    if f.endswith('.py') or f.endswith('.ipynb'):
-                        files_to_check.append(os.path.join(root, f))
+            abs_t = os.path.normcase(os.path.abspath(target_path))
+            if abs_t in ('/', 'c:\\', 'd:\\', 'c:/', 'd:/') or (len(abs_t) <= 3 and abs_t[1:3] == ':\\'):
+                files_to_check = []
+            else:
+                ignored_dirs = {'.git', '__pycache__', '.pytest_cache', 'tests', 'test', 'pycheck', 'node_modules', '.venv', 'venv'}
+                for root, dirs, files in os.walk(target_path):
+                    dirs[:] = [d for d in dirs if d not in ignored_dirs and not d.startswith('.')]
+                    for f in files:
+                        if f.endswith('.py') or f.endswith('.ipynb'):
+                            files_to_check.append(os.path.join(root, f))
 
     opaque_reasons = []
     for f in files_to_check:
