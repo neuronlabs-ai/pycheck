@@ -7,6 +7,7 @@ to detect when future-tainted data reaches training/prediction sinks.
 import ast
 import os
 import json
+import hashlib
 from typing import Dict, Set, List, Optional, Tuple
 from pycheck.rules import Diagnostic
 
@@ -36,16 +37,21 @@ class TaintTracker:
     
     _artifact_taints: Dict[str, str] = {}
     _artifact_contaminations: Dict[str, str] = {}
+    _artifact_hashes: Dict[str, str] = {}
+    _artifact_mtimes: Dict[str, float] = {}
 
     @classmethod
     def clear_artifacts(cls):
         """Reset persistent serialized artifact taint lineage."""
         cls._artifact_taints.clear()
         cls._artifact_contaminations.clear()
+        cls._artifact_hashes.clear()
+        cls._artifact_mtimes.clear()
 
     @classmethod
-    def register_artifact(cls, path: str, taint: Optional[str] = None, contamination: Optional[str] = None):
-        """Explicitly register lineage taint or contamination for a serialized artifact."""
+    def register_artifact(cls, path: str, taint: Optional[str] = None, contamination: Optional[str] = None,
+                          sha256: Optional[str] = None, mtime: Optional[float] = None):
+        """Explicitly register lineage taint, contamination, and cryptographic seals for a serialized artifact."""
         base = os.path.basename(path)
         if taint:
             cls._artifact_taints[path] = taint
@@ -53,6 +59,12 @@ class TaintTracker:
         if contamination:
             cls._artifact_contaminations[path] = contamination
             cls._artifact_contaminations[base] = contamination
+        if sha256:
+            cls._artifact_hashes[path] = sha256
+            cls._artifact_hashes[base] = sha256
+        if mtime:
+            cls._artifact_mtimes[path] = mtime
+            cls._artifact_mtimes[base] = mtime
 
     def __init__(self):
         self.tainted_vars: Dict[str, TaintSource] = {}
@@ -241,6 +253,18 @@ class TaintTracker:
                 try:
                     with open(manifest_path, encoding='utf-8') as fp:
                         lineage_data = json.load(fp)
+                        artifacts_map = lineage_data.get("artifacts", {})
+                        for art, meta in artifacts_map.items():
+                            if isinstance(meta, dict):
+                                self.register_artifact(
+                                    art,
+                                    taint=meta.get("taint"),
+                                    contamination=meta.get("contamination"),
+                                    sha256=meta.get("sha256"),
+                                    mtime=meta.get("mtime")
+                                )
+                            elif isinstance(meta, str):
+                                self.register_artifact(art, taint=meta)
                         for art, t in lineage_data.get("taints", {}).items():
                             self.register_artifact(art, taint=t)
                         for art, c in lineage_data.get("contaminations", {}).items():
@@ -619,6 +643,27 @@ class TaintTracker:
                             art_name = str(self.constants[kw.value.id])
             if art_name:
                 art_base = os.path.basename(art_name)
+                # Check cryptographic SHA-256 seal integrity if artifact exists on disk
+                base_dir = os.path.dirname(os.path.abspath(self.filepath)) if (self.filepath and self.filepath != "<string>") else os.getcwd()
+                disk_path = art_name if os.path.isabs(art_name) else os.path.join(base_dir, art_name)
+                if not os.path.isfile(disk_path) and os.path.isfile(os.path.join(os.getcwd(), art_name)):
+                    disk_path = os.path.join(os.getcwd(), art_name)
+                
+                if os.path.isfile(disk_path):
+                    expected_hash = TaintTracker._artifact_hashes.get(art_name) or TaintTracker._artifact_hashes.get(art_base)
+                    if expected_hash:
+                        try:
+                            with open(disk_path, 'rb') as fp_disk:
+                                actual_hash = hashlib.sha256(fp_disk.read()).hexdigest()
+                            if actual_hash != expected_hash:
+                                self.diagnostics.append(Diagnostic(
+                                    node.lineno, node.col_offset, "error", "L001",
+                                    f"Lineage seal broken: artifact '{art_base}' content hash mismatch (expected {expected_hash[:8]}..., actual {actual_hash[:8]}...). Modified outside PyCheck.",
+                                    "Re-run feature pipeline to update lineage manifest"
+                                ))
+                        except Exception:
+                            pass
+
                 if art_name in TaintTracker._artifact_taints:
                     return f"serialized artifact '{art_base}' carries persisted future taint ({TaintTracker._artifact_taints[art_name]})"
                 if art_base in TaintTracker._artifact_taints:

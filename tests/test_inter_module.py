@@ -408,3 +408,47 @@ model.fit(df, y)
     assert len(f001_diags) >= 1
     assert any("alpha_factors.csv" in d['message'] for d in f001_diags)
 
+
+def test_cryptographic_lineage_seal_tamper_detection(tmp_path):
+    """Verify that modifying an artifact out-of-band triggers L001 Lineage Seal Broken."""
+    import hashlib
+    from pycheck.flow import TaintTracker
+    TaintTracker.clear_artifacts()
+
+    # Step 1: Create legitimate parquet file and record its SHA-256 in manifest
+    parquet_file = tmp_path / "dataset.parquet"
+    parquet_file.write_bytes(b"ORIGINAL_DATASET_PAYLOAD_V1")
+    orig_hash = hashlib.sha256(b"ORIGINAL_DATASET_PAYLOAD_V1").hexdigest()
+
+    manifest = tmp_path / ".pycheck_lineage.json"
+    manifest.write_text(f"""
+{{
+    "artifacts": {{
+        "dataset.parquet": {{
+            "sha256": "{orig_hash}",
+            "taint": "future leak from upstream"
+        }}
+    }}
+}}
+""", encoding="utf-8")
+
+    # Step 2: Tamper with dataset.parquet out-of-band!
+    parquet_file.write_bytes(b"TAMPERED_OR_MODIFIED_DATASET_V2")
+
+    train_py = tmp_path / "train.py"
+    train_py.write_text("""
+import pandas as pd
+from sklearn.linear_model import Ridge
+
+df = pd.read_parquet("dataset.parquet")
+y = pd.Series([1, 2, 3])
+model = Ridge()
+model.fit(df, y)
+""", encoding="utf-8")
+
+    diags, _ = analyze_file(str(train_py))
+    codes = [d['code'] for d in diags]
+    assert 'L001' in codes
+    l001_msgs = [d['message'] for d in diags if d['code'] == 'L001']
+    assert any("Lineage seal broken" in m and "hash mismatch" in m for m in l001_msgs)
+
