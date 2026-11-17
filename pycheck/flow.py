@@ -6,6 +6,7 @@ to detect when future-tainted data reaches training/prediction sinks.
 
 import ast
 import os
+import json
 from typing import Dict, Set, List, Optional, Tuple
 from pycheck.rules import Diagnostic
 
@@ -33,6 +34,26 @@ class TaintTracker:
       - F002: Test partition or contaminated data flows into training sinks
     """
     
+    _artifact_taints: Dict[str, str] = {}
+    _artifact_contaminations: Dict[str, str] = {}
+
+    @classmethod
+    def clear_artifacts(cls):
+        """Reset persistent serialized artifact taint lineage."""
+        cls._artifact_taints.clear()
+        cls._artifact_contaminations.clear()
+
+    @classmethod
+    def register_artifact(cls, path: str, taint: Optional[str] = None, contamination: Optional[str] = None):
+        """Explicitly register lineage taint or contamination for a serialized artifact."""
+        base = os.path.basename(path)
+        if taint:
+            cls._artifact_taints[path] = taint
+            cls._artifact_taints[base] = taint
+        if contamination:
+            cls._artifact_contaminations[path] = contamination
+            cls._artifact_contaminations[base] = contamination
+
     def __init__(self):
         self.tainted_vars: Dict[str, TaintSource] = {}
         self.diagnostics: List[Diagnostic] = []
@@ -44,6 +65,8 @@ class TaintTracker:
         self.test_contaminated_vars: Dict[str, str] = {}
         self.aliases: Dict[str, str] = {}
         self.functions: Dict[str, ast.FunctionDef] = {}
+        self.classes: Dict[str, ast.ClassDef] = {}
+        self.instance_classes: Dict[str, str] = {}
         self.filepath: str = "<string>"
         self.train_markers = ('_train', 'train_', 'x_train', 'y_train', 'x_tr', 'y_tr', '_trn', 'trn_', 'train_df', 'train_data', 'train_set')
         self.test_markers = ('_test', 'test_', 'x_test', 'y_test', 'x_val', 'y_val', '_val', 'val_', '_eval', 'eval_', 'holdout', 'validation', 'test_df', 'test_data', 'test_set')
@@ -59,6 +82,8 @@ class TaintTracker:
         self.test_contaminated_vars.clear()
         self.aliases.clear()
         self.functions.clear()
+        self.classes.clear()
+        self.instance_classes.clear()
         
         # Two-pass analysis:
         # Pass 1: Identify taint & provenance sources, follow reassignments and combinations
@@ -105,8 +130,16 @@ class TaintTracker:
                 return True
         return False
 
-    def _index_imported_functions(self, tree: ast.AST, base_dir: str):
-        """Discover and index FunctionDefs from locally imported modules."""
+    def _index_imported_functions(self, tree: ast.AST, base_dir: str, visited_files: Optional[Set[str]] = None, parsed_cache: Optional[Dict[str, ast.AST]] = None):
+        """Discover and index FunctionDefs and ClassDefs from locally imported modules."""
+        if visited_files is None:
+            visited_files = set()
+        if parsed_cache is None:
+            parsed_cache = {}
+
+        if self.filepath and self.filepath != "<string>":
+            visited_files.add(os.path.normcase(os.path.abspath(self.filepath)))
+
         candidate_dirs = [base_dir]
         src_dir = os.path.join(base_dir, "src")
         if os.path.isdir(src_dir):
@@ -120,7 +153,7 @@ class TaintTracker:
             if isinstance(n, ast.Import):
                 for alias in n.names:
                     parts = alias.name.split('.')
-                    targets.append((alias.name, parts, None))
+                    targets.append((alias.asname or alias.name, parts, None))
             elif isinstance(n, ast.ImportFrom):
                 if n.level and n.level > 0:
                     cur = base_dir
@@ -129,15 +162,15 @@ class TaintTracker:
                     if n.module:
                         parts = n.module.split('.')
                         for alias in n.names:
-                            targets.append((alias.name, parts, alias.name))
+                            targets.append((alias.asname or alias.name, parts, alias.name))
                     else:
                         for alias in n.names:
-                            targets.append((alias.name, [alias.name], None))
+                            targets.append((alias.asname or alias.name, [alias.name], None))
                 elif n.module:
                     parts = n.module.split('.')
                     for alias in n.names:
-                        targets.append((alias.name, parts, alias.name))
-                        targets.append((alias.name, parts + [alias.name], None))
+                        targets.append((alias.asname or alias.name, parts, alias.name))
+                        targets.append((alias.asname or alias.name, parts + [alias.name], None))
 
             for alias_name, parts, specific_fn in targets:
                 for c_dir in candidate_dirs:
@@ -145,25 +178,55 @@ class TaintTracker:
                     candidates_paths = [rel_base + ".py", os.path.join(rel_base, "__init__.py")]
                     for py_p in candidates_paths:
                         if os.path.isfile(py_p):
-                            try:
-                                with open(py_p, encoding='utf-8', errors='ignore') as fp:
-                                    mod_ast = ast.parse(fp.read(), filename=py_p)
-                                mod_name = parts[-1]
-                                for node in ast.walk(mod_ast):
-                                    if isinstance(node, ast.ClassDef):
-                                        if specific_fn is None or node.name == specific_fn:
-                                            for sub_node in ast.walk(node):
-                                                if isinstance(sub_node, ast.FunctionDef):
-                                                    self.functions[sub_node.name] = sub_node
-                                                    self.functions[f"{node.name}.{sub_node.name}"] = sub_node
-                                    elif isinstance(node, ast.FunctionDef):
-                                        if specific_fn is None or node.name == specific_fn:
-                                            self.functions[node.name] = node
-                                            self.functions[f"{mod_name}.{node.name}"] = node
-                                            if specific_fn and alias_name and alias_name != node.name:
+                            norm_p = os.path.normcase(os.path.abspath(py_p))
+                            mod_ast = parsed_cache.get(norm_p)
+                            if mod_ast is None:
+                                try:
+                                    with open(py_p, encoding='utf-8', errors='ignore') as fp:
+                                        mod_ast = ast.parse(fp.read(), filename=py_p)
+                                    parsed_cache[norm_p] = mod_ast
+                                except Exception:
+                                    continue
+
+                            mod_name = parts[-1]
+                            for node in ast.walk(mod_ast):
+                                if isinstance(node, ast.ClassDef):
+                                    self.classes[node.name] = node
+                                    if alias_name and alias_name != node.name:
+                                        self.classes[alias_name] = node
+                                        self.classes[f"{alias_name}.{node.name}"] = node
+                                    if specific_fn is None or node.name == specific_fn:
+                                        for sub_node in ast.walk(node):
+                                            if isinstance(sub_node, ast.FunctionDef):
+                                                self.functions[sub_node.name] = sub_node
+                                                self.functions[f"{node.name}.{sub_node.name}"] = sub_node
+                                                if alias_name:
+                                                    self.functions[f"{alias_name}.{sub_node.name}"] = sub_node
+                                                    self.functions[f"{alias_name}.{node.name}.{sub_node.name}"] = sub_node
+                                elif isinstance(node, ast.FunctionDef):
+                                    if specific_fn is None or node.name == specific_fn:
+                                        self.functions[node.name] = node
+                                        self.functions[f"{mod_name}.{node.name}"] = node
+                                        if alias_name:
+                                            self.functions[f"{alias_name}.{node.name}"] = node
+                                            if specific_fn and alias_name != node.name:
                                                 self.functions[alias_name] = node
-                            except Exception:
-                                pass
+
+                            # Class inheritance resolution in imported modules
+                            for c_name, c_node in list(self.classes.items()):
+                                for base in c_node.bases:
+                                    b_name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
+                                    if b_name and b_name in self.classes:
+                                        base_cls = self.classes[b_name]
+                                        for sub_node in ast.walk(base_cls):
+                                            if isinstance(sub_node, ast.FunctionDef):
+                                                self.functions.setdefault(f"{c_name}.{sub_node.name}", sub_node)
+                                                self.functions.setdefault(sub_node.name, sub_node)
+
+                            # Recursive indexing with cycle prevention
+                            if norm_p not in visited_files:
+                                visited_files.add(norm_p)
+                                self._index_imported_functions(mod_ast, os.path.dirname(norm_p), visited_files=visited_files, parsed_cache=parsed_cache)
 
     def _collect_taints(self, tree: ast.AST):
         """Pass 1: Walk the AST, index helper functions, track taint and provenance."""
@@ -171,10 +234,41 @@ class TaintTracker:
         if self.filepath and self.filepath != "<string>" and os.path.isfile(self.filepath):
             self._index_imported_functions(tree, os.path.dirname(os.path.abspath(self.filepath)))
 
-        # Index helper functions defined in the current AST
+        # Also load lineage manifest if present in project dir
+        if self.filepath and self.filepath != "<string>":
+            manifest_path = os.path.join(os.path.dirname(os.path.abspath(self.filepath)), ".pycheck_lineage.json")
+            if os.path.isfile(manifest_path):
+                try:
+                    with open(manifest_path, encoding='utf-8') as fp:
+                        lineage_data = json.load(fp)
+                        for art, t in lineage_data.get("taints", {}).items():
+                            self.register_artifact(art, taint=t)
+                        for art, c in lineage_data.get("contaminations", {}).items():
+                            self.register_artifact(art, contamination=c)
+                except Exception:
+                    pass
+
+        # Index helper functions and classes defined in the current AST
         for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef):
+            if isinstance(node, ast.ClassDef):
+                self.classes[node.name] = node
+                for sub_node in ast.walk(node):
+                    if isinstance(sub_node, ast.FunctionDef):
+                        self.functions[sub_node.name] = sub_node
+                        self.functions[f"{node.name}.{sub_node.name}"] = sub_node
+            elif isinstance(node, ast.FunctionDef):
                 self.functions[node.name] = node
+
+        # Resolve local class inheritance
+        for c_name, c_node in list(self.classes.items()):
+            for base in c_node.bases:
+                b_name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
+                if b_name and b_name in self.classes:
+                    base_cls = self.classes[b_name]
+                    for sub_node in ast.walk(base_cls):
+                        if isinstance(sub_node, ast.FunctionDef):
+                            self.functions.setdefault(f"{c_name}.{sub_node.name}", sub_node)
+                            self.functions.setdefault(sub_node.name, sub_node)
 
         # Extract literal constants
         for node in ast.walk(tree):
@@ -203,6 +297,66 @@ class TaintTracker:
                                 elif len(names) >= 2:
                                     if names[0]: self.train_vars.add(names[0])
                                     if names[1]: self.test_vars.add(names[1])
+
+                # Instance instantiation tracking
+                if isinstance(stmt.value, ast.Call):
+                    c_name = self._get_call_name(stmt.value)
+                    if c_name in self.classes or any(k.endswith(f".{c_name}") for k in self.classes):
+                        for target in stmt.targets:
+                            t_name = self._get_var_name(target)
+                            if t_name:
+                                self.instance_classes[t_name] = c_name
+
+                # Tuple/list unpacking from helper function returns (mixed clean/tainted returns)
+                for target in stmt.targets:
+                    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(stmt.value, ast.Call):
+                        func_name = None
+                        if isinstance(stmt.value.func, ast.Name):
+                            func_name = stmt.value.func.id
+                        elif isinstance(stmt.value.func, ast.Attribute):
+                            if isinstance(stmt.value.func.value, ast.Name):
+                                inst_var = stmt.value.func.value.id
+                                if inst_var in self.instance_classes:
+                                    func_name = f"{self.instance_classes[inst_var]}.{stmt.value.func.attr}"
+                                else:
+                                    func_name = f"{inst_var}.{stmt.value.func.attr}"
+                            if not func_name or func_name not in self.functions:
+                                func_name = stmt.value.func.attr
+                        
+                        if func_name and func_name in self.functions:
+                            f_def = self.functions[func_name]
+                            ret_tuples = [n for n in ast.walk(f_def) if isinstance(n, ast.Return) and isinstance(n.value, (ast.Tuple, ast.List)) and len(n.value.elts) == len(target.elts)]
+                            if ret_tuples:
+                                ret = ret_tuples[0]
+                                local_taints = {}
+                                local_contams = {}
+                                for f_stmt in self._iter_statements(f_def):
+                                    if isinstance(f_stmt, ast.Assign):
+                                        lt = self._expr_taint(f_stmt.value)
+                                        lc = self._expr_contains_test(f_stmt.value)
+                                        for ltgt in f_stmt.targets:
+                                            ltgt_name = self._get_var_name(ltgt)
+                                            if ltgt_name:
+                                                if lt: local_taints[ltgt_name] = lt
+                                                if lc: local_contams[ltgt_name] = lc
+
+                                for idx, t_elt in enumerate(target.elts):
+                                    var_name = self._get_var_name(t_elt)
+                                    if not var_name:
+                                        continue
+                                    r_elt = ret.value.elts[idx]
+                                    r_name = self._get_var_name(r_elt)
+
+                                    elt_taint = self._expr_taint(r_elt) or (local_taints.get(r_name) if r_name else None)
+                                    if elt_taint:
+                                        self.tainted_vars[var_name] = TaintSource(
+                                            var_name, f"element {idx} of '{func_name}()' ({elt_taint})", stmt.lineno, stmt.col_offset
+                                        )
+                                    
+                                    elt_contam = self._expr_contains_test(r_elt) or (local_contams.get(r_name) if r_name else None)
+                                    if elt_contam:
+                                        self.test_contaminated_vars[var_name] = f"element {idx} of '{func_name}()' ({elt_contam})"
+                                        self.train_vars.discard(var_name)
 
                 # 2. Check for temporal slicing splits: df[:split_point] vs df[split_point:]
                 if isinstance(stmt.value, ast.Subscript):
@@ -448,6 +602,28 @@ class TaintTracker:
     def _call_taint(self, node: ast.Call) -> Optional[str]:
         """Check if a function call produces tainted output."""
         call_name = self._get_call_name(node)
+        deserialization_methods = {'read_parquet', 'read_csv', 'read_feather', 'read_pickle', 'read_table', 'read_hdf', 'read_sql', 'load'}
+        if call_name in deserialization_methods:
+            art_name = None
+            if node.args:
+                if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    art_name = node.args[0].value
+                elif isinstance(node.args[0], ast.Name) and node.args[0].id in self.constants:
+                    art_name = str(self.constants[node.args[0].id])
+            if not art_name:
+                for kw in node.keywords:
+                    if kw.arg in ('path', 'path_or_buf', 'filepath_or_buffer', 'filepath'):
+                        if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            art_name = kw.value.value
+                        elif isinstance(kw.value, ast.Name) and kw.value.id in self.constants:
+                            art_name = str(self.constants[kw.value.id])
+            if art_name:
+                art_base = os.path.basename(art_name)
+                if art_name in TaintTracker._artifact_taints:
+                    return f"serialized artifact '{art_base}' carries persisted future taint ({TaintTracker._artifact_taints[art_name]})"
+                if art_base in TaintTracker._artifact_taints:
+                    return f"serialized artifact '{art_base}' carries persisted future taint ({TaintTracker._artifact_taints[art_base]})"
+
         if call_name in ('concat', 'concatenate', 'vstack', 'hstack', 'append', 'merge', 'join', 'assign', 'DataFrame', 'Series', 'array', 'asarray', 'from_dict'):
             for arg in node.args:
                 arg_t = self._expr_taint(arg)
@@ -501,7 +677,11 @@ class TaintTracker:
             func_name = node.func.id
         elif isinstance(node.func, ast.Attribute):
             if isinstance(node.func.value, ast.Name):
-                func_name = f"{node.func.value.id}.{node.func.attr}"
+                inst_var = node.func.value.id
+                if inst_var in self.instance_classes:
+                    func_name = f"{self.instance_classes[inst_var]}.{node.func.attr}"
+                else:
+                    func_name = f"{node.func.value.id}.{node.func.attr}"
             if not func_name or func_name not in self.functions:
                 common_std_methods = {'mean', 'std', 'sum', 'min', 'max', 'count', 'head', 'tail',
                                       'fit', 'predict', 'transform', 'items', 'keys', 'values',
@@ -665,6 +845,61 @@ class TaintTracker:
                                     f"Test data passed to training sink: keyword '{kw_name}' receives test partition '{base_var}' in .{method}()",
                                     "Call .{method}() only on training data, use .transform() or .predict() on test data"))
 
+                # Check serialization sinks (persistent artifact lineage)
+                serialization_sinks = {'to_parquet', 'to_csv', 'to_feather', 'to_pickle', 'to_hdf', 'to_sql'}
+                if method in serialization_sinks:
+                    artifact_name = None
+                    if node.args:
+                        if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                            artifact_name = node.args[0].value
+                        elif isinstance(node.args[0], ast.Name) and node.args[0].id in self.constants:
+                            artifact_name = str(self.constants[node.args[0].id])
+                    if not artifact_name:
+                        for kw in node.keywords:
+                            if kw.arg in ('path', 'path_or_buf', 'filepath_or_buffer', 'where'):
+                                if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                    artifact_name = kw.value.value
+                                elif isinstance(kw.value, ast.Name) and kw.value.id in self.constants:
+                                    artifact_name = str(self.constants[kw.value.id])
+                    
+                    artifact_base = os.path.basename(artifact_name) if artifact_name else "<artifact>"
+
+                    # Check future taint serialization
+                    obj_taint = self._expr_taint(node.func.value)
+                    if not obj_taint and node.args:
+                        for a in node.args[1:]:
+                            t = self._expr_taint(a)
+                            if t:
+                                obj_taint = t
+                                break
+                    if obj_taint:
+                        if artifact_name:
+                            TaintTracker._artifact_taints[artifact_name] = obj_taint
+                            TaintTracker._artifact_taints[artifact_base] = obj_taint
+                        self.diagnostics.append(Diagnostic(
+                            node.lineno, node.col_offset, "error", "F001",
+                            f"Future-tainted data serialized to artifact '{artifact_base}': {obj_taint}",
+                            "Do not persist future-tainted features to disk"
+                        ))
+
+                    # Check test contamination serialization
+                    obj_contam = self._expr_contains_test(node.func.value)
+                    if not obj_contam and node.args:
+                        for a in node.args[1:]:
+                            c = self._expr_contains_test(a)
+                            if c:
+                                obj_contam = c
+                                break
+                    if obj_contam:
+                        if artifact_name:
+                            TaintTracker._artifact_contaminations[artifact_name] = obj_contam
+                            TaintTracker._artifact_contaminations[artifact_base] = obj_contam
+                        self.diagnostics.append(Diagnostic(
+                            node.lineno, node.col_offset, "error", "F002",
+                            f"Data contamination: test partition or contaminated data serialized to artifact '{artifact_base}' ({obj_contam})",
+                            "Do not serialize test or contaminated data into feature storage"
+                        ))
+
     def _expr_contains_test(self, expr: Optional[ast.AST]) -> Optional[str]:
         """Check if an expression incorporates test partition data or contaminated variables."""
         if expr is None:
@@ -684,6 +919,27 @@ class TaintTracker:
         # 2. Function / Method Calls
         if isinstance(expr, ast.Call):
             call_name = self._get_call_name(expr)
+            if call_name in ('read_parquet', 'read_csv', 'read_feather', 'read_pickle', 'read_table', 'read_hdf', 'read_sql', 'load'):
+                art_name = None
+                if expr.args:
+                    if isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, str):
+                        art_name = expr.args[0].value
+                    elif isinstance(expr.args[0], ast.Name) and expr.args[0].id in self.constants:
+                        art_name = str(self.constants[expr.args[0].id])
+                if not art_name:
+                    for kw in expr.keywords:
+                        if kw.arg in ('path', 'path_or_buf', 'filepath_or_buffer', 'filepath'):
+                            if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                                art_name = kw.value.value
+                            elif isinstance(kw.value, ast.Name) and kw.value.id in self.constants:
+                                art_name = str(self.constants[kw.value.id])
+                if art_name:
+                    art_base = os.path.basename(art_name)
+                    if art_name in TaintTracker._artifact_contaminations:
+                        return f"serialized artifact '{art_base}' carries persisted test contamination ({TaintTracker._artifact_contaminations[art_name]})"
+                    if art_base in TaintTracker._artifact_contaminations:
+                        return f"serialized artifact '{art_base}' carries persisted test contamination ({TaintTracker._artifact_contaminations[art_base]})"
+
             # Concatenation & container construction: pd.concat([X_train, X_test]), pd.DataFrame({'a': X_test})
             if call_name in ('concat', 'concatenate', 'vstack', 'hstack', 'DataFrame', 'Series', 'array', 'asarray', 'from_dict'):
                 for arg in expr.args:
@@ -695,13 +951,13 @@ class TaintTracker:
                     if reason:
                         return f"{call_name}({kw.arg}=...) including {reason}"
             
-            # Method calls: .append(), .merge(), .join()
+            # Method calls
             if isinstance(expr.func, ast.Attribute):
                 method = expr.func.attr
+                obj_reason = self._expr_contains_test(expr.func.value)
+                if obj_reason:
+                    return f".{method}() on {obj_reason}"
                 if method in ('append', 'merge', 'join'):
-                    obj_reason = self._expr_contains_test(expr.func.value)
-                    if obj_reason:
-                        return f".{method}() on {obj_reason}"
                     for arg in expr.args:
                         arg_reason = self._expr_contains_test(arg)
                         if arg_reason:
@@ -713,7 +969,11 @@ class TaintTracker:
                 func_name = expr.func.id
             elif isinstance(expr.func, ast.Attribute):
                 if isinstance(expr.func.value, ast.Name):
-                    func_name = f"{expr.func.value.id}.{expr.func.attr}"
+                    inst_var = expr.func.value.id
+                    if inst_var in self.instance_classes:
+                        func_name = f"{self.instance_classes[inst_var]}.{expr.func.attr}"
+                    else:
+                        func_name = f"{expr.func.value.id}.{expr.func.attr}"
                 if not func_name or func_name not in self.functions:
                     common_std_methods = {'mean', 'std', 'sum', 'min', 'max', 'count', 'head', 'tail',
                                           'fit', 'predict', 'transform', 'items', 'keys', 'values',
