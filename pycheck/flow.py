@@ -150,7 +150,13 @@ class TaintTracker:
                                     mod_ast = ast.parse(fp.read(), filename=py_p)
                                 mod_name = parts[-1]
                                 for node in ast.walk(mod_ast):
-                                    if isinstance(node, ast.FunctionDef):
+                                    if isinstance(node, ast.ClassDef):
+                                        if specific_fn is None or node.name == specific_fn:
+                                            for sub_node in ast.walk(node):
+                                                if isinstance(sub_node, ast.FunctionDef):
+                                                    self.functions[sub_node.name] = sub_node
+                                                    self.functions[f"{node.name}.{sub_node.name}"] = sub_node
+                                    elif isinstance(node, ast.FunctionDef):
                                         if specific_fn is None or node.name == specific_fn:
                                             self.functions[node.name] = node
                                             self.functions[f"{mod_name}.{node.name}"] = node
@@ -359,10 +365,15 @@ class TaintTracker:
         if node is None:
             return None
 
-        # Container propagation: [features, target] or (features, target)
-        if isinstance(node, (ast.List, ast.Tuple)):
+        # Container propagation: [features, target], (features, target), {'feat': feature}
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             for elt in node.elts:
                 t = self._expr_taint(elt)
+                if t:
+                    return t
+        if isinstance(node, ast.Dict):
+            for val in node.values:
+                t = self._expr_taint(val)
                 if t:
                     return t
 
@@ -437,7 +448,7 @@ class TaintTracker:
     def _call_taint(self, node: ast.Call) -> Optional[str]:
         """Check if a function call produces tainted output."""
         call_name = self._get_call_name(node)
-        if call_name in ('concat', 'concatenate', 'vstack', 'hstack', 'append', 'merge', 'join', 'assign'):
+        if call_name in ('concat', 'concatenate', 'vstack', 'hstack', 'append', 'merge', 'join', 'assign', 'DataFrame', 'Series', 'array', 'asarray', 'from_dict'):
             for arg in node.args:
                 arg_t = self._expr_taint(arg)
                 if arg_t:
@@ -488,8 +499,15 @@ class TaintTracker:
         func_name = None
         if isinstance(node.func, ast.Name):
             func_name = node.func.id
-        elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-            func_name = f"{node.func.value.id}.{node.func.attr}"
+        elif isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name):
+                func_name = f"{node.func.value.id}.{node.func.attr}"
+            if not func_name or func_name not in self.functions:
+                common_std_methods = {'mean', 'std', 'sum', 'min', 'max', 'count', 'head', 'tail',
+                                      'fit', 'predict', 'transform', 'items', 'keys', 'values',
+                                      'to_csv', 'to_numpy', 'values', 'copy', 'dropna', 'fillna'}
+                if node.func.attr in self.functions and node.func.attr not in common_std_methods:
+                    func_name = node.func.attr
 
         if func_name and func_name in self.functions:
             f_def = self.functions[func_name]
@@ -666,19 +684,16 @@ class TaintTracker:
         # 2. Function / Method Calls
         if isinstance(expr, ast.Call):
             call_name = self._get_call_name(expr)
-            # Concatenation: pd.concat([X_train, X_test]), np.concatenate, np.vstack
-            if call_name in ('concat', 'concatenate', 'vstack', 'hstack'):
-                if expr.args:
-                    arg0 = expr.args[0]
-                    if isinstance(arg0, (ast.List, ast.Tuple)):
-                        for elt in arg0.elts:
-                            reason = self._expr_contains_test(elt)
-                            if reason:
-                                return f"concatenation ({call_name}) including {reason}"
-                    else:
-                        reason = self._expr_contains_test(arg0)
-                        if reason:
-                            return f"concatenation ({call_name}) including {reason}"
+            # Concatenation & container construction: pd.concat([X_train, X_test]), pd.DataFrame({'a': X_test})
+            if call_name in ('concat', 'concatenate', 'vstack', 'hstack', 'DataFrame', 'Series', 'array', 'asarray', 'from_dict'):
+                for arg in expr.args:
+                    reason = self._expr_contains_test(arg)
+                    if reason:
+                        return f"{call_name}() including {reason}"
+                for kw in expr.keywords:
+                    reason = self._expr_contains_test(kw.value)
+                    if reason:
+                        return f"{call_name}({kw.arg}=...) including {reason}"
             
             # Method calls: .append(), .merge(), .join()
             if isinstance(expr.func, ast.Attribute):
@@ -696,8 +711,15 @@ class TaintTracker:
             func_name = None
             if isinstance(expr.func, ast.Name):
                 func_name = expr.func.id
-            elif isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name):
-                func_name = f"{expr.func.value.id}.{expr.func.attr}"
+            elif isinstance(expr.func, ast.Attribute):
+                if isinstance(expr.func.value, ast.Name):
+                    func_name = f"{expr.func.value.id}.{expr.func.attr}"
+                if not func_name or func_name not in self.functions:
+                    common_std_methods = {'mean', 'std', 'sum', 'min', 'max', 'count', 'head', 'tail',
+                                          'fit', 'predict', 'transform', 'items', 'keys', 'values',
+                                          'to_csv', 'to_numpy', 'values', 'copy', 'dropna', 'fillna'}
+                    if expr.func.attr in self.functions and expr.func.attr not in common_std_methods:
+                        func_name = expr.func.attr
 
             if func_name and func_name in self.functions:
                     f_def = self.functions[func_name]
@@ -727,10 +749,15 @@ class TaintTracker:
                 return left_r
             return self._expr_contains_test(expr.right)
         
-        # 4. List / Tuple: [a, b]
-        if isinstance(expr, (ast.List, ast.Tuple)):
+        # 4. List / Tuple / Set / Dict: [a, b], {'a': b}
+        if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
             for elt in expr.elts:
                 r = self._expr_contains_test(elt)
+                if r:
+                    return r
+        if isinstance(expr, ast.Dict):
+            for val in expr.values:
+                r = self._expr_contains_test(val)
                 if r:
                     return r
         

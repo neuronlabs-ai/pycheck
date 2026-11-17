@@ -118,3 +118,40 @@ model.fit(df[['safe_sig']], y)
     diags, _ = analyze_file(str(train_py))
     errors = [d for d in diags if d['severity'] == 'error']
     assert len(errors) == 0
+
+
+def test_cross_file_class_method_and_dict_container(tmp_path):
+    engine_py = tmp_path / "alpha_engine.py"
+    engine_py.write_text("""
+import pandas as pd
+
+class AlphaEngine:
+    def __init__(self, data):
+        self.data = data
+
+    def get_signal(self):
+        return self.data['close'].shift(-1)
+""", encoding="utf-8")
+
+    train_py = tmp_path / "train.py"
+    train_py.write_text("""
+import pandas as pd
+from sklearn.linear_model import Ridge
+from alpha_engine import AlphaEngine
+
+df = pd.DataFrame({'close': [1, 2, 3, 4, 5]})
+engine = AlphaEngine(df)
+sig = engine.get_signal()
+y = df['close']
+
+model = Ridge()
+# Test dict-to-DataFrame container propagation:
+model.fit(pd.DataFrame({'s': sig}), y)
+""", encoding="utf-8")
+
+    diags, _ = analyze_file(str(train_py))
+    codes = [d['code'] for d in diags]
+    assert 'F001' in codes
+    f001_msgs = [d['message'] for d in diags if d['code'] == 'F001']
+    assert any("get_signal" in m and "DataFrame" in m for m in f001_msgs)
+
