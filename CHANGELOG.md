@@ -4,6 +4,31 @@ All notable changes to `pycheck-neuron` are documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.2.2] — 2026-12-03
+
+### Added
+- **Heuristic Confidence Caveats (`[confidence: medium]`)**:
+  - Added explicit `[confidence: medium]` metadata and a `[Caution]` summary line in terminal output when heuristic rules fire (such as `T010`/`T011` inside helper functions, `T013` causal resampling, `T020`–`T022` ordered non-temporal data, `C001`–`C007`, and `U001`–`U004`/`U006`), helping practitioners verify flagged lines in context.
+- **Expanded Leakage Recall & Framework Support**:
+  - `T004`: Detects un-shifted `.expanding()` aggregations computed prior to train/test splitting.
+  - `T020`: Flags shuffled CV over ordered `range()` / `np.arange()` time-indexed DataFrames.
+  - `C002` & `C003`: Expanded exact target column overlap detection (`y`) and post-trade outcome feature columns (`stop_loss_hit`, `pnl`, `drawdown`, etc.).
+  - Native recognition for Freqtrade FreqAI `&-` / `&s-` label column conventions.
+
+### Fixed
+- **False-Positive Reduction & Control-Flow Safety**:
+  - Fixed `RecursionError` crashes on mutually recursive or cyclic Python call graphs in `pycheck/flow.py` (`_active_call_stack` cycle guard).
+  - Exempted validation kwargs (`eval_set`, `sample_weight_eval_set`, `validation_data`) from spurious `F002` train-partition contamination errors.
+  - Added subscript train-key provenance (`data_dictionary["train_features"]`), causal slice-window handling (`iloc[i-6:i-1]`), causal `.resample()` OHLCV exemptions, keyword-arg `.fit_transform(X=X, y=y)` matching in `T010`, and token-boundary matching in `T017`/`T018`.
+- Aligned `README.md` rule severities with `pycheck --list` (`T021`/`T022`/`U003` Warning, `U001` Info) and synced `neuronc pycheck` CLI delegation.
+
+## [1.2.1] — 2026-11-18
+
+### Added
+- **Cross-File Inter-Module Taint Propagation**:
+  - Tracks temporal taint and partition provenance across imported local Python modules and helper class methods, plus dictionary-to-DataFrame container taint propagation.
+  - Reports unscanned local import audit boundaries and SHA-256 artifact seal checks (`L001`).
+
 ## [1.2.0] — 2026-11-13
 
 ### Added

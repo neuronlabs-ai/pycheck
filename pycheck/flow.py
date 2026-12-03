@@ -8,6 +8,7 @@ import ast
 import os
 import json
 import hashlib
+import tokenize
 from typing import Dict, Set, List, Optional, Tuple
 from pycheck.rules import Diagnostic
 
@@ -79,6 +80,7 @@ class TaintTracker:
         self.functions: Dict[str, ast.FunctionDef] = {}
         self.classes: Dict[str, ast.ClassDef] = {}
         self.instance_classes: Dict[str, str] = {}
+        self._active_call_stack: Set[str] = set()
         self.filepath: str = "<string>"
         self.train_markers = ('_train', 'train_', 'x_train', 'y_train', 'x_tr', 'y_tr', '_trn', 'trn_', 'train_df', 'train_data', 'train_set')
         self.test_markers = ('_test', 'test_', 'x_test', 'y_test', 'x_val', 'y_val', '_val', 'val_', '_eval', 'eval_', 'holdout', 'validation', 'test_df', 'test_data', 'test_set')
@@ -96,6 +98,7 @@ class TaintTracker:
         self.functions.clear()
         self.classes.clear()
         self.instance_classes.clear()
+        self._active_call_stack.clear()
         
         # Two-pass analysis:
         # Pass 1: Identify taint & provenance sources, follow reassignments and combinations
@@ -194,7 +197,7 @@ class TaintTracker:
                             mod_ast = parsed_cache.get(norm_p)
                             if mod_ast is None:
                                 try:
-                                    with open(py_p, encoding='utf-8', errors='ignore') as fp:
+                                    with tokenize.open(py_p) as fp:
                                         mod_ast = ast.parse(fp.read(), filename=py_p)
                                     parsed_cache[norm_p] = mod_ast
                                 except Exception:
@@ -471,6 +474,27 @@ class TaintTracker:
                                 self.test_vars.add(t_name)
                             elif src_name in self.train_vars and t_name not in self.test_contaminated_vars:
                                 self.train_vars.add(t_name)
+                        if t_name not in self.test_contaminated_vars and t_name not in self.test_vars:
+                            has_train_key = any(
+                                isinstance(n, ast.Subscript)
+                                and isinstance(n.slice, ast.Constant)
+                                and isinstance(n.slice.value, str)
+                                and any(m in n.slice.value.lower() for m in self.train_markers)
+                                for n in ast.walk(stmt.value)
+                            )
+                            uses_train_var = any(
+                                isinstance(n, ast.Name) and n.id in self.train_vars
+                                for n in ast.walk(stmt.value)
+                            )
+                            uses_test_var = any(
+                                (isinstance(n, ast.Name) and n.id in self.test_vars)
+                                or (isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Constant)
+                                    and isinstance(n.slice.value, str)
+                                    and any(m in n.slice.value.lower() for m in self.test_markers))
+                                for n in ast.walk(stmt.value)
+                            )
+                            if (has_train_key or uses_train_var) and not uses_test_var:
+                                self.train_vars.add(t_name)
 
             elif isinstance(stmt, ast.AugAssign):
                 self._check_augassign_taint(stmt)
@@ -506,7 +530,7 @@ class TaintTracker:
                 if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Constant) and isinstance(target.slice.value, str):
                     col_name = target.slice.value
                     target_markers = {'target', 'y', 'label', 'next_close', 'next_price', 'future_return'}
-                    if not any(m in col_name.lower() for m in target_markers):
+                    if not self._is_target_name(col_name) and not any(m in col_name.lower() for m in target_markers):
                         is_direct_shift_call = isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute) and node.value.func.attr in ('shift', 'roll', 'pct_change', 'diff')
                         if not is_direct_shift_call:
                             self.diagnostics.append(Diagnostic(
@@ -735,36 +759,42 @@ class TaintTracker:
                     func_name = node.func.attr
 
         if func_name and func_name in self.functions:
-            f_def = self.functions[func_name]
-            param_names = [a.arg for a in f_def.args.args]
-            tainted_args = []
-            for idx, arg in enumerate(node.args):
-                arg_t = self._expr_taint(arg)
-                if arg_t:
-                    p_name = param_names[idx] if idx < len(param_names) else f"arg{idx}"
-                    tainted_args.append((p_name, arg_t))
-            for kw in node.keywords:
-                kw_t = self._expr_taint(kw.value)
-                if kw_t and kw.arg:
-                    tainted_args.append((kw.arg, kw_t))
+            if func_name in self._active_call_stack:
+                return None
+            self._active_call_stack.add(func_name)
+            try:
+                f_def = self.functions[func_name]
+                param_names = [a.arg for a in f_def.args.args]
+                tainted_args = []
+                for idx, arg in enumerate(node.args):
+                    arg_t = self._expr_taint(arg)
+                    if arg_t:
+                        p_name = param_names[idx] if idx < len(param_names) else f"arg{idx}"
+                        tainted_args.append((p_name, arg_t))
+                for kw in node.keywords:
+                    kw_t = self._expr_taint(kw.value)
+                    if kw_t and kw.arg:
+                        tainted_args.append((kw.arg, kw_t))
 
-            # 1. If arguments are tainted, check if return uses that parameter
-            if tainted_args:
+                # 1. If arguments are tainted, check if return uses that parameter
+                if tainted_args:
+                    ret_nodes = [n for n in ast.walk(f_def) if isinstance(n, ast.Return) and n.value is not None]
+                    for p_name, arg_t in tainted_args:
+                        for ret in ret_nodes:
+                            ret_names = {n.id for n in ast.walk(ret.value) if isinstance(n, ast.Name)}
+                            if p_name in ret_names:
+                                return f"'{func_name}()' propagating tainted parameter '{p_name}' ({arg_t})"
+                    p_name, arg_t = tainted_args[0]
+                    return f"'{func_name}()' called with tainted input ({arg_t})"
+
+                # 2. Check if the function return statement itself produces future taint!
                 ret_nodes = [n for n in ast.walk(f_def) if isinstance(n, ast.Return) and n.value is not None]
-                for p_name, arg_t in tainted_args:
-                    for ret in ret_nodes:
-                        ret_names = {n.id for n in ast.walk(ret.value) if isinstance(n, ast.Name)}
-                        if p_name in ret_names:
-                            return f"'{func_name}()' propagating tainted parameter '{p_name}' ({arg_t})"
-                p_name, arg_t = tainted_args[0]
-                return f"'{func_name}()' called with tainted input ({arg_t})"
-
-            # 2. Check if the function return statement itself produces future taint!
-            ret_nodes = [n for n in ast.walk(f_def) if isinstance(n, ast.Return) and n.value is not None]
-            for ret in ret_nodes:
-                ret_taint = self._expr_taint(ret.value)
-                if ret_taint:
-                    return f"'{func_name}()' returns future-tainted data ({ret_taint})"
+                for ret in ret_nodes:
+                    ret_taint = self._expr_taint(ret.value)
+                    if ret_taint:
+                        return f"'{func_name}()' returns future-tainted data ({ret_taint})"
+            finally:
+                self._active_call_stack.discard(func_name)
         elif isinstance(node.func, ast.Name):
             # Check if calling an unknown function with tainted arguments
             for arg in node.args:
@@ -798,6 +828,33 @@ class TaintTracker:
         
         return None
     
+    @staticmethod
+    def _is_target_name(name: Optional[str]) -> bool:
+        """Recognize conventional target names, including DataFrame column paths."""
+        if not name:
+            return False
+        final_name = name.lower().rsplit('.', 1)[-1]
+        exact = {
+            'y', 'target', 'targets', 'label', 'labels', 'y_true', 'y_train', 'y_test',
+            'next_tok', 'next_token', 'next_word', 'next_char', 'next_close',
+            'next_price', 'next_return', 'next_ret', 'future_return', 'forward_return',
+            'fwd_ret',
+        }
+        return final_name in exact or final_name.startswith(('y_', 'target_', 'label_', '&-', '&s-'))
+
+    @classmethod
+    def _is_target_expression(cls, node: ast.AST) -> bool:
+        """Recognize target variables/columns through simple label transformations."""
+        for child in ast.walk(node):
+            if isinstance(child, ast.Name) and cls._is_target_name(child.id):
+                return True
+            if (isinstance(child, ast.Subscript)
+                    and isinstance(child.slice, ast.Constant)
+                    and isinstance(child.slice.value, str)
+                    and cls._is_target_name(child.slice.value)):
+                return True
+        return False
+
     def _check_sinks(self, tree: ast.AST):
         """Pass 2: Check if tainted or test-contaminated data flows into sensitive sinks."""
         for node in ast.walk(tree):
@@ -813,19 +870,15 @@ class TaintTracker:
                 
                 if method in sinks:
                     # Check positional arguments for future taint (F001)
-                    # Exemption: In supervised forecasting, target label (y) is legitimately future-shifted (e.g. y = df['close'].shift(-1)).
+                    # Exemption: In supervised forecasting, target labels are legitimately future-shifted.
                     # Future taint is strictly forbidden in input features X (arg 0), but permitted in target y (arg 1).
                     for idx, arg in enumerate(node.args):
                         # Exemption: In supervised forecasting, the target label (y, label, target) is legitimately future-shifted.
                         if idx == 1 and method in ('fit', 'fit_predict', 'train', 'partial_fit', 'score'):
-                            arg_name = self._get_var_name(arg)
-                            target_markers = {'y', 'target', 'label', 'labels', 'targets'}
-                            if arg_name and any(m == arg_name.lower() or arg_name.lower().startswith(('y_', 'target_', 'label_')) for m in target_markers):
+                            if self._is_target_expression(arg):
                                 continue
                         if idx == 2 and method in ('cross_validate', 'cross_val_score', 'cross_val_predict'):
-                            arg_name = self._get_var_name(arg)
-                            target_markers = {'y', 'target', 'label', 'labels', 'targets'}
-                            if arg_name and any(m == arg_name.lower() or arg_name.lower().startswith(('y_', 'target_', 'label_')) for m in target_markers):
+                            if self._is_target_expression(arg):
                                 continue
                         arg_taint = self._expr_taint(arg)
                         if arg_taint:
@@ -873,11 +926,19 @@ class TaintTracker:
                                     f"Test data passed to training sink: '{base_var}' is a test/validation partition but is passed to .{method}()",
                                     "Call .{method}() only on training data, use .transform() or .predict() on test data"))
                     
+                    validation_monitor_kwargs = {
+                        'eval_set', 'sample_weight_eval_set', 'validation_data',
+                        'val_data', 'valid_sets',
+                    }
                     for kw in node.keywords:
+                        kw_name = kw.arg if kw.arg else "**kwargs"
+                        if kw_name in validation_monitor_kwargs:
+                            continue
                         var_name = self._get_var_name(kw.value)
+                        if kw_name in validation_monitor_kwargs:
+                            continue
                         if var_name:
                             base_var = var_name.split('.')[0]
-                            kw_name = kw.arg if kw.arg else "**kwargs"
                             if base_var in self.test_contaminated_vars:
                                 reason = self.test_contaminated_vars[base_var]
                                 self.diagnostics.append(Diagnostic(

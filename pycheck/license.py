@@ -1,7 +1,9 @@
-"""
-PyCheck Enterprise Air-Gapped Licensing Engine
-Enables offline cryptographic license validation for quantitative hedge funds and institutional desks.
-Zero data egress — verifies signatures 100% locally with zero external network requests.
+"""Legacy license prototype retained for compatibility and unit-level experiments.
+
+This HMAC prototype embeds its key in the package and is not secure for paid
+entitlement checks. The CLI and GitHub Action do not use it. Do not issue or
+accept these keys for commercial access; production licensing needs a proper
+signature scheme with a private issuer key kept outside this package.
 """
 
 import os
@@ -12,7 +14,7 @@ import json
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Tuple
 
-# Master Verification Seed for Offline Air-Gapped Verification
+# Development-only HMAC secret. It is public because it ships in this source.
 _MASTER_VERIFY_KEY = b"NEURON_PYCHECK_ENTERPRISE_CAUSAL_INTEGRITY_2026_SOVEREIGN"
 _LICENSE_FILE_PATH = os.path.expanduser("~/.pycheck/license.key")
 
@@ -23,7 +25,7 @@ def generate_license_key(
     expiry_date: str = "2027-12-31",
     secret_key: bytes = _MASTER_VERIFY_KEY
 ) -> str:
-    """Generate a tamper-evident air-gapped enterprise license key."""
+    """Generate a development/test key; this format is not suitable for licensing."""
     payload = f"{firm_name.strip()}:{tier.strip().upper()}:{expiry_date.strip()}"
     signature = hmac.new(secret_key, payload.encode("utf-8"), hashlib.sha256).hexdigest()[:24].upper()
     sanitized_firm = "".join(c for c in firm_name.upper() if c.isalnum())[:12]
@@ -36,7 +38,7 @@ def verify_license_key(
     secret_key: bytes = _MASTER_VERIFY_KEY
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
-    Validate an air-gapped enterprise license key offline.
+    Validate the legacy development/test key format.
     Returns: (is_valid, message, metadata)
     """
     if not license_key or not license_key.strip():

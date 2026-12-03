@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>Real-time detection of temporal lookahead bias, causal confusion, and data leakage directly in your editor.</strong>
+  <strong>Local static-analysis findings for common Python ML data and validation mistakes.</strong>
 </p>
 
 <p align="center">
@@ -19,17 +19,17 @@
 
 ## Why PyCheck?
 
-Standard linters (`flake8`, `pylint`, `ruff`) check for syntax, unused imports, and formatting. Python itself runs lookahead code without throwing a single exception. 
+Standard linters (`flake8`, `pylint`, `ruff`) focus on syntax, unused imports, and formatting. Python does not know whether a data transformation accidentally uses future observations.
 
-As a result, quantitative researchers and ML engineers often spend months tuning strategies that produce **artificially inflated backtests** (e.g. 50%+ CAGR or 95% accuracy), only to lose capital when deployed live.
+PyCheck adds AST-based checks for selected patterns in ML and time-series code. Static checks can report suspicious code, but cannot establish that a model is valid or free of every form of leakage.
 
-**PyCheck catches these silent errors inside VS Code in real-time across Pandas, Polars, and PyTorch — before you run a single backtest.**
+**PyCheck reports supported patterns in VS Code when a Python file is opened, saved, or focused.**
 
 ```python
 # Standard linters see nothing wrong here.
-# PyCheck highlights these with instant red squiggly lines:
+# PyCheck can report supported patterns when the document is analyzed:
 
-df['target'] = df['close'].shift(-1)   # ❌ ERROR[T001]: Future data access
+df['future_feature'] = df['close'].shift(-1)   # ❌ ERROR[T001]: Future data access
 pl.col('close').shift(n=-1)            # ❌ ERROR[T001]: Polars lookahead leak
 X_scaled = scaler.fit_transform(X)     # ❌ ERROR[T010]: Test data leaks into train
 torch.roll(seq, shifts=-1)             # ❌ ERROR[T019]: Deep learning tensor future rotation
@@ -41,11 +41,12 @@ df['enc'] = df.groupby('cat')['y'].transform('mean') # ❌ ERROR[T018]: In-sampl
 
 ## Key Features
 
-- **⚡ Instant Real-Time Analysis**: Runs on file open, file save (`Ctrl+S`), or tab switch.
-- **🔍 Actionable Hover Diagnostics**: Hover over any red or yellow squiggle to see the mathematical explanation and the drop-in remediation code.
+- **⚡ On-open and on-save analysis**: Runs when a Python file is opened, saved (`Ctrl+S`), or focused.
+- **🔍 Hover diagnostics**: Hover over a finding to see its message and available help text.
 - **📋 Problems Panel Integration**: All findings appear neatly organized under the VS Code Problems panel (`Ctrl+Shift+M`).
-- **🛡️ Status Bar Indicator**: Click `$(shield) PyCheck` in the bottom status bar anytime to manually trigger an audit.
-- **🔒 100% Offline & Private**: All AST analysis runs locally on your machine. Zero telemetry, zero cloud calls, zero external dependencies.
+- **🛡️ Status Bar Indicator**: Click `$(shield) PyCheck` in the bottom status bar to analyze the active Python file.
+- **Command Palette**: Run `PyCheck: Analyze Active Python File` to analyze the current Python document.
+- **🔒 Local analysis**: Source analysis runs through the local Python interpreter. The extension does not upload source code.
 
 ---
 
@@ -59,13 +60,15 @@ pip install -U pycheck-neuron
 ```
 
 ### 2. Open any Python ML or Trading Script
-That's it! Open any `.py` file containing pandas, scikit-learn, numpy, or trading code. PyCheck immediately begins scanning for leakage.
+Open a `.py` file. PyCheck runs the installed CLI when the file opens, saves, or becomes active. Findings depend on supported patterns and the rules' known limitations.
 
 ---
 
-## What It Catches (33 Rules)
+## What It Catches (37 Rules)
 
-### Temporal Leak Rules (18 Rules)
+These descriptions summarize rule intent. Checks rely on AST patterns and heuristics; they can miss unsupported code shapes and can flag intentional operations. Review findings before changing code.
+
+### Temporal Leak Rules (22 Rules)
 * **`T001`**: `.shift(-1)` — negative shift accesses future rows.
 * **`T002`**: Random `train_test_split()` on time-series data.
 * **`T003`**: `.rolling()` computed before partition splitting.
@@ -84,6 +87,10 @@ That's it! Open any `.py` file containing pandas, scikit-learn, numpy, or tradin
 * **`T016`**: `merge_asof` with forward or nearest direction.
 * **`T017`**: Target laundering across un-split partitions.
 * **`T018`**: **In-sample self-target encoding leaks** (`groupby().transform('mean')`, `TargetEncoder(cv=None)`).
+* **`T019`**: `np.roll(arr, -k)` rotates future values into the present.
+* **`T020`**: Shuffled K-fold validation on chronologically sorted time-series data.
+* **`T021`**: Calibration using shuffled cross-validation on time-series data.
+* **`T022`**: `cross_val_predict` using shuffled folds on time-series data.
 
 ### Causal Confusion Rules (7 Rules)
 * **`C001`**: `.corr()` used as decision criteria for trading or treatment.
@@ -114,7 +121,9 @@ You can customize PyCheck in your VS Code `settings.json`:
 | :--- | :--- | :--- |
 | `pycheck.enabled` | `true` | Enable or disable PyCheck analysis |
 | `pycheck.pythonPath` | `"python"` | Custom path to your Python interpreter (e.g. inside a conda or venv) |
-| `pycheck.showInfo` | `false` | Surface informational architectural tips alongside errors and warnings |
+| `pycheck.showInfo` | `false` | Include informational findings |
+| `pycheck.ignore` | `""` | Comma-separated rule codes to ignore |
+| `pycheck.select` | `""` | Comma-separated rule codes to run exclusively |
 
 ---
 
@@ -123,4 +132,4 @@ You can customize PyCheck in your VS Code `settings.json`:
 - **License**: MIT
 - **GitHub Repository**: [github.com/neuronlabs-ai/pycheck](https://github.com/neuronlabs-ai/pycheck)
 - **PyPI Package**: [pypi.org/project/pycheck-neuron](https://pypi.org/project/pycheck-neuron)
-- **Language Origin**: Built as the Python companion to [NEURON Zero-Leakage Programming Language](https://github.com/neuronlabs-ai/neuron-lang).
+- **Related project**: [NEURON Programming Language](https://github.com/neuronlabs-ai/neuron-lang) is maintained separately; this extension only analyzes Python files.

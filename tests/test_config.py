@@ -43,7 +43,7 @@ quiet = true
 def test_analyze_code_with_ignore_and_select():
     code = """
 import pandas as pd
-df['y'] = df['close'].shift(-1)
+df['future_feature'] = df['close'].shift(-1)
 corr = df['close'].corr()
 """
     # Without filter: both T001 and C001

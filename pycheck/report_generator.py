@@ -1,45 +1,58 @@
-"""
-PyCheck Institutional HTML & PDF Report Generator
-Produces publication-grade, verifiable audit certificates for LP allocators, risk committees, and operational due diligence (ODD).
-"""
+"""Generate a printable report of PyCheck's static-analysis results."""
 
+import html
 import json
 from typing import Dict, Any, Optional
+from pycheck import __version__
 from pycheck.rules import ALL_RULES
 
 
-def generate_html_audit_report(cert: Dict[str, Any], firm_name: Optional[str] = None, watermark: Optional[str] = None) -> str:
-    """Generate a high-end, printable HTML/PDF audit certificate."""
-    is_clean = cert.get("audit_status") == "CERTIFIED_ZERO_LEAKAGE"
-    cert_id = cert.get("certificate_id", "CERT-POC-UNASSIGNED")
-    timestamp = cert.get("timestamp_utc", "")
-    commit = cert.get("git_commit", "N/A")
-    branch = cert.get("git_branch", "N/A")
+def generate_html_static_analysis_report(cert: Dict[str, Any], firm_name: Optional[str] = None, watermark: Optional[str] = None) -> str:
+    """Generate a printable HTML report for a PyCheck scan."""
+    is_clean = cert.get("audit_status") == "NO_ERROR_OR_WARNING_FINDINGS"
+    warning_only = cert.get("audit_status") == "WARNING_FINDINGS_DETECTED"
+    info_only = cert.get("audit_status") == "INFO_FINDINGS_DETECTED"
+    unverifiable = str(cert.get("audit_status", "")).startswith("UNVERIFIABLE")
+    cert_id = html.escape(str(cert.get("report_id", "REPORT-UNASSIGNED")), quote=True)
+    timestamp = html.escape(str(cert.get("timestamp_utc", "")), quote=True)
+    commit = html.escape(str(cert.get("git_commit", "N/A")), quote=True)
+    branch = html.escape(str(cert.get("git_branch", "N/A")), quote=True)
     scanned_count = cert.get("scanned_files_count", 0)
     unscanned_count = cert.get("unscanned_local_imports_count", 0)
     total_errors = cert.get("total_errors", 0)
     total_warnings = cert.get("total_warnings", 0)
-    digest = cert.get("sha256_digital_seal", "")
+    digest = html.escape(str(cert.get("sha256_report_digest", "")), quote=True)
 
-    status_badge = "VERIFIED PASS &bull; ZERO LEAKAGE" if is_clean else f"AUDIT FAILED &bull; {total_errors} LEAKS DETECTED"
-    badge_bg = "rgba(34, 197, 94, 0.15)" if is_clean else "rgba(239, 68, 68, 0.15)"
-    badge_border = "#22c55e" if is_clean else "#ef4444"
-    badge_color = "#4ade80" if is_clean else "#f87171"
+    if is_clean:
+        status_badge = "NO ERROR OR WARNING FINDINGS"
+        badge_bg, badge_border, badge_color = "rgba(34, 197, 94, 0.15)", "#22c55e", "#4ade80"
+    elif warning_only:
+        status_badge = f"WARNINGS DETECTED • {total_warnings} WARNINGS"
+        badge_bg, badge_border, badge_color = "rgba(245, 158, 11, 0.15)", "#f59e0b", "#b45309"
+    elif info_only:
+        status_badge = f"INFORMATIONAL FINDINGS • {cert.get('total_infos', 0)}"
+        badge_bg, badge_border, badge_color = "rgba(59, 130, 246, 0.12)", "#3b82f6", "#1d4ed8"
+    elif unverifiable:
+        status_badge = "SCAN UNVERIFIABLE"
+        badge_bg, badge_border, badge_color = "rgba(245, 158, 11, 0.15)", "#f59e0b", "#b45309"
+    else:
+        status_badge = f"FINDINGS DETECTED • {total_errors} ERRORS"
+        badge_bg, badge_border, badge_color = "rgba(239, 68, 68, 0.15)", "#ef4444", "#f87171"
 
-    firm_display = firm_name if firm_name else "Institutional Asset Management Desk"
-    watermark_display = watermark if watermark else "PROOF-OF-CAUSALITY &bull; VERIFIED"
+    firm_display = html.escape(str(firm_name), quote=True) if firm_name else "Unspecified project"
 
-    invariants = cert.get("invariants_verified", {})
-    t_status = "PASSED (0 Lookahead Leaks)" if invariants.get("temporal_lookahead_free") else "FAILED (Lookahead Detected)"
-    f_status = "PASSED (Clean Lineage)" if invariants.get("partition_provenance_clean") else "FAILED (Cross-Fold Contamination)"
-    c_status = "PASSED (Causal Mode Isolated)" if invariants.get("causal_intervention_isolated") else "FAILED (Confounded Modes)"
-    u_status = "PASSED (Guards Present)" if invariants.get("uncertainty_guards_present") else "FAILED (Uncertainty Violated)"
+    category_findings = cert.get("category_findings", {})
+    t_status = "No matching error findings" if category_findings.get("temporal", {}).get("error_count", 0) == 0 else "Error findings detected"
+    f_status = "No matching error findings" if category_findings.get("data_flow", {}).get("error_count", 0) == 0 else "Error findings detected"
+    c_status = "No matching error findings" if category_findings.get("causal", {}).get("error_count", 0) == 0 else "Error findings detected"
+    u_status = "No matching error findings" if category_findings.get("uncertainty", {}).get("error_count", 0) == 0 else "Error findings detected"
+    d_status = "No matching error findings" if category_findings.get("data_quality", {}).get("error_count", 0) == 0 else "Error findings detected"
 
     html_template = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Proof-of-Causality™ Audit Certificate — {cert_id}</title>
+  <title>PyCheck Static Analysis Report — {cert_id}</title>
   <style>
     @page {{
       size: A4 portrait;
@@ -193,9 +206,9 @@ def generate_html_audit_report(cert: Dict[str, Any], firm_name: Optional[str] = 
   <div class="cert-sheet">
     <div class="header-bar">
       <div class="header-title">
-        <h1>PROOF-OF-CAUSALITY™ AUDIT CERTIFICATE</h1>
-        <p>Issued by PyCheck &bull; Neuron Labs Institutional Governance Core</p>
-        <p style="color: #0f172a; font-weight: 600; margin-top: 0.4rem;">Audited Entity: {firm_display}</p>
+        <h1>PYCHECK STATIC ANALYSIS REPORT</h1>
+        <p>Generated by PyCheck &bull; Automated source-code scan</p>
+        <p style="color: #0f172a; font-weight: 600; margin-top: 0.4rem;">Project label: {firm_display}</p>
       </div>
       <div class="status-stamp">{status_badge}</div>
     </div>
@@ -206,7 +219,7 @@ def generate_html_audit_report(cert: Dict[str, Any], firm_name: Optional[str] = 
         <strong>{cert_id}</strong>
       </div>
       <div class="meta-item">
-        <span>Audit Timestamp (UTC)</span>
+        <span>Scan Timestamp (UTC)</span>
         <strong>{timestamp}</strong>
       </div>
       <div class="meta-item">
@@ -215,69 +228,68 @@ def generate_html_audit_report(cert: Dict[str, Any], firm_name: Optional[str] = 
       </div>
       <div class="meta-item">
         <span>Coverage & Scope</span>
-        <strong>{scanned_count} files ({unscanned_count} external imports)</strong>
+        <strong>{scanned_count} files ({unscanned_count} local imports not scanned)</strong>
+      </div>
+      <div class="meta-item">
+        <span>Finding Counts</span>
+        <strong>{total_errors} errors · {total_warnings} warnings · {cert.get('total_infos', 0)} info</strong>
       </div>
     </div>
 
-    <div class="section-title">Static Invariant Verification Audit Checklist</div>
+    <div class="section-title">Static Analysis Findings Summary</div>
     <table class="invariants-table">
       <thead>
         <tr>
-          <th>Invariant Category</th>
+          <th>Rule Category</th>
           <th>Coverage</th>
-          <th>Verification Status</th>
+          <th>Scan Result</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td><strong>Temporal Lookahead Invariants</strong><br><small style="color: #64748b;">No .shift(-k), negative differences, backward fills, or un-purged windows</small></td>
-          <td>Rules T001–T019</td>
-          <td class="{'status-pass' if invariants.get('temporal_lookahead_free') else 'status-fail'}">{t_status}</td>
+          <td><strong>Temporal Rules</strong><br><small style="color: #64748b;">Checks supported patterns such as future shifts, backward fills, and centered windows</small></td>
+          <td>Rules T001–T022</td>
+          <td class="{'status-pass' if category_findings.get('temporal', {}).get('error_count', 0) == 0 else 'status-fail'}">{t_status}</td>
         </tr>
         <tr>
-          <td><strong>Cross-Fold Partition Provenance</strong><br><small style="color: #64748b;">No test fold contamination, global scalers fit before split, or fold leakage</small></td>
+          <td><strong>Data Flow &amp; Partition Provenance</strong><br><small style="color: #64748b;">Checks supported patterns for taint and train/test contamination</small></td>
           <td>Rules F001–F002</td>
-          <td class="{'status-pass' if invariants.get('partition_provenance_clean') else 'status-fail'}">{f_status}</td>
+          <td class="{'status-pass' if category_findings.get('data_flow', {}).get('error_count', 0) == 0 else 'status-fail'}">{f_status}</td>
         </tr>
         <tr>
-          <td><strong>Causal Mode Isolation</strong><br><small style="color: #64748b;">No observational correlation conflated with interventional treatment</small></td>
+          <td><strong>Causal Confusion Rules</strong><br><small style="color: #64748b;">Checks supported patterns associated with causal analysis</small></td>
           <td>Rules C001–C007</td>
-          <td class="{'status-pass' if invariants.get('causal_intervention_isolated') else 'status-fail'}">{c_status}</td>
+          <td class="{'status-pass' if category_findings.get('causal', {}).get('error_count', 0) == 0 else 'status-fail'}">{c_status}</td>
         </tr>
         <tr>
-          <td><strong>Uncertainty Dispersion Bounds</strong><br><small style="color: #64748b;">Enforces out-of-sample uncertainty guards and non-anticipative calibration</small></td>
+          <td><strong>Uncertainty Rules</strong><br><small style="color: #64748b;">Checks supported prediction, calibration, and evaluation patterns</small></td>
           <td>Rules U001–U006</td>
-          <td class="{'status-pass' if invariants.get('uncertainty_guards_present') else 'status-fail'}">{u_status}</td>
+          <td class="{'status-pass' if category_findings.get('uncertainty', {}).get('error_count', 0) == 0 else 'status-fail'}">{u_status}</td>
+        </tr>
+        <tr>
+          <td><strong>Data Quality Rules</strong><br><small style="color: #64748b;">Checks selected error-handling and data-operation patterns</small></td>
+          <td>Rules D002–D003</td>
+          <td class="{'status-pass' if category_findings.get('data_quality', {}).get('error_count', 0) == 0 else 'status-fail'}">{d_status}</td>
         </tr>
       </tbody>
     </table>
 
-    <div class="section-title">Operational Due Diligence (ODD) Sign-Off</div>
+    <div class="section-title">Scope and Limitations</div>
     <p style="font-size: 0.82rem; color: #475569; line-height: 1.5;">
-      This document certifies that the quantitative model backtest associated with Git commit <code>{commit[:12]}</code>
-      has undergone automated static analysis against 37 formal time-series safety invariants.
-      Zero known instances of lookahead contamination, post-event conditioning, or cross-fold leakage were detected.
+      This report summarizes supported static-analysis checks for the files scanned. “No error or warning findings” means this scan found no matching error-level or warning-level diagnostics; it does not prove that a strategy is correct, causal, profitable, or free of all leakage. Review informational findings and confirm that the intended files and dependencies were included.
     </p>
 
-    <div class="signature-grid">
-      <div class="sig-block">
-        <div class="sig-line"></div>
-        <div class="sig-role">Lead Quantitative Portfolio Manager</div>
-        <div class="sig-desc">Attests to strategy model specification and historical data bounds</div>
-      </div>
-      <div class="sig-block">
-        <div class="sig-line"></div>
-        <div class="sig-role">Chief Risk Officer / Head of ODD</div>
-        <div class="sig-desc">Attests to risk controls, independent execution, and LP audit compliance</div>
-      </div>
-    </div>
-
     <div class="footer-seal">
-      DIGITAL AUDIT SEAL (SHA-256): {digest}<br>
-      Verification Engine: PyCheck v1.2.1 by Neuron Labs (https://neuron-lab.org/pycheck)
+      SHA-256 Report Digest: {digest}<br>
+      PyCheck v{__version__} &bull; Data-flow checks are summarized separately from the {len(ALL_RULES)} registered rules.<br>
+      A digest is not a digital signature or independent attestation.
     </div>
   </div>
 </body>
 </html>
 """
     return html_template
+
+
+# Deprecated import compatibility. This function generates a scan report, not an audit certificate.
+generate_html_audit_report = generate_html_static_analysis_report

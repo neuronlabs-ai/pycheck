@@ -7,4 +7,4 @@
 # desc: bound-method alias
 
 sh = df['close'].shift
-df['y'] = sh(-1)
+df['future_feature'] = sh(-1)

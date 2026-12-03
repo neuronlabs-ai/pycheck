@@ -4,6 +4,6 @@
 # accept: 
 # allow: 
 # xfail: 
-# desc: shift(periods=-1) keyword
+# desc: shift(periods=-1) keyword into a feature column
 
-df['y'] = df['close'].shift(periods=-1)
+df['future_feature'] = df['close'].shift(periods=-1)

@@ -1,28 +1,26 @@
-"""
-Unit tests for PyCheck Proof-of-Causality Audit Certificate generator.
-"""
+"""Unit tests for PyCheck's static-analysis report generator."""
 
 import os
 import json
-from pycheck.audit import generate_proof_of_causality_certificate, format_certificate_text
+from pycheck.audit import generate_static_analysis_report, format_static_analysis_report
 
 
-def test_audit_certificate_clean():
-    cert = generate_proof_of_causality_certificate(
+def test_audit_report_discloses_warning_findings():
+    report = generate_static_analysis_report(
         target_path=".",
         total_files=5,
         total_errors=0,
         total_warnings=2,
         diagnostics_by_file={}
     )
-    assert cert["audit_status"] == "CERTIFIED_ZERO_LEAKAGE"
-    assert cert["invariants_verified"]["temporal_lookahead_free"] is True
-    assert cert["certificate_id"].startswith("CERT-POC-")
-    assert len(cert["sha256_digital_seal"]) == 64
+    assert report["audit_status"] == "WARNING_FINDINGS_DETECTED"
+    assert report["category_findings"]["temporal"]["error_count"] == 0
+    assert report["report_id"].startswith("PYCHECK-REPORT-")
+    assert len(report["sha256_report_digest"]) == 64
     
-    text = format_certificate_text(cert)
-    assert "[VERIFIED PASS]" in text
-    assert cert["certificate_id"] in text
+    text = format_static_analysis_report(report)
+    assert "[WARNINGS DETECTED: 2]" in text
+    assert report["report_id"] in text
 
 
 def test_audit_certificate_leaks_detected():
@@ -32,21 +30,21 @@ def test_audit_certificate_leaks_detected():
             {"code": "F001", "severity": "error", "message": "Cross-fold leakage"}
         ]
     }
-    cert = generate_proof_of_causality_certificate(
+    report = generate_static_analysis_report(
         target_path="strategy.py",
         total_files=1,
         total_errors=2,
         total_warnings=0,
         diagnostics_by_file=fake_diags
     )
-    assert cert["audit_status"] == "AUDIT_FAILED_LEAKAGE_DETECTED"
-    assert cert["invariants_verified"]["temporal_lookahead_free"] is False
-    assert cert["invariants_verified"]["partition_provenance_clean"] is False
-    assert cert["breakdown"]["temporal_errors"] == 1
-    assert cert["breakdown"]["partition_leak_errors"] == 1
+    assert report["audit_status"] == "ERROR_FINDINGS_DETECTED"
+    assert report["category_findings"]["temporal"]["error_count"] == 1
+    assert report["category_findings"]["data_flow"]["error_count"] == 1
+    assert report["breakdown"]["temporal_errors"] == 1
+    assert report["breakdown"]["partition_leak_errors"] == 1
     
-    text = format_certificate_text(cert)
-    assert "[AUDIT FAILED]" in text
+    text = format_static_analysis_report(report)
+    assert "[ERROR FINDINGS DETECTED]" in text
 
 
 def test_find_unscanned_local_imports(tmp_path):

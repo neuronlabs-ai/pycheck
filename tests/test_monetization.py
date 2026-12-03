@@ -10,8 +10,8 @@ from pycheck.license import (
     save_license_file,
     _MASTER_VERIFY_KEY
 )
-from pycheck.report_generator import generate_html_audit_report
-from pycheck.audit import generate_proof_of_causality_certificate
+from pycheck.report_generator import generate_html_static_analysis_report
+from pycheck.audit import generate_static_analysis_report
 
 
 def test_license_key_generation_and_verification():
@@ -47,7 +47,7 @@ def test_license_key_expiration():
 
 
 def test_html_audit_report_generation():
-    cert = generate_proof_of_causality_certificate(
+    report = generate_static_analysis_report(
         target_path="dummy_path.py",
         total_files=1,
         total_errors=0,
@@ -56,12 +56,11 @@ def test_html_audit_report_generation():
         scanned_file_paths=["dummy_path.py"],
         syntax_errors=[]
     )
-    html = generate_html_audit_report(cert, firm_name="Citadel Securities")
+    html = generate_html_static_analysis_report(report, firm_name="Citadel Securities")
     
     assert "<!DOCTYPE html>" in html
-    assert "PROOF-OF-CAUSALITY™ AUDIT CERTIFICATE" in html
+    assert "PYCHECK STATIC ANALYSIS REPORT" in html
     assert "Citadel Securities" in html
-    assert "VERIFIED PASS" in html
-    assert cert["sha256_digital_seal"] in html
-    assert "Lead Quantitative Portfolio Manager" in html
-    assert "Chief Risk Officer" in html
+    assert "NO ERROR OR WARNING FINDINGS" in html
+    assert report["sha256_report_digest"] in html
+    assert "not a digital signature or independent attestation" in html

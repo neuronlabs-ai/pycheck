@@ -51,7 +51,7 @@ df['future_signal'] = df['close'].shift(-1)
         assert "fingerprint" in item
         assert "location" in item
         assert item["location"]["lines"]["begin"] == 3
-        assert "NEURON" in item["description"]
+        assert "[T001]" in item["description"]
     finally:
         if os.path.exists(f_name):
             os.remove(f_name)

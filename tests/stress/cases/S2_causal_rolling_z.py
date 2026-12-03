@@ -2,7 +2,7 @@
 # kind: clean
 # expect: NONE
 # accept: 
-# allow: T003
+# allow:
 # xfail:
 # desc: rolling z-score is causal
 

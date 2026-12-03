@@ -903,13 +903,13 @@ class TestNpRollNegative:
 class TestV105RegressionsAndEnhancements:
     """Regression and enhancement tests for v1.0.5 fixes."""
 
-    def test_headline_target_assignment_triggers_t001(self):
-        """README headline example: df['target'] = df['close'].shift(-1) MUST trigger T001."""
-        _check(T001_ShiftNegative(), "df['target'] = df['close'].shift(-1)", expect_hit=True)
+    def test_target_column_construction_is_not_a_t001_feature_warning(self):
+        """A shifted DataFrame target column is label construction; flow analysis checks its use."""
+        _check(T001_ShiftNegative(), "df['target'] = df['close'].shift(-1)", expect_hit=False)
 
-    def test_df_y_shift_negative_triggers_t001(self):
-        """df['y'] = df['close'].shift(-1) MUST trigger T001."""
-        _check(T001_ShiftNegative(), "df['y'] = df['close'].shift(-1)", expect_hit=True)
+    def test_df_y_shift_negative_is_target_construction(self):
+        """A shifted y column is label construction, not a feature warning by itself."""
+        _check(T001_ShiftNegative(), "df['y'] = df['close'].shift(-1)", expect_hit=False)
 
     def test_reverse_cumsum_triggers_t001(self):
         """df['ret'][::-1].cumsum()[::-1] computes future cumulative sum."""
@@ -1238,5 +1238,143 @@ sharpe = (np.mean(daily_pnls) / np.std(daily_pnls)) * np.sqrt(252)
 """
         diags, _ = analyze_code(code)
         assert not any(d['code'] == 'T010' for d in diags), "Sharpe ratio formula must not be flagged as T010"
+
+    def test_causal_backward_slice_minmax_exempt_from_t010(self):
+        code = """
+import pandas as pd
+df = pd.DataFrame({'low': [10, 9, 8, 9, 10, 11], 'high': [12, 11, 10, 11, 12, 13]})
+i = 6
+micro_atr = 0.5
+sl_long = df['low'].iloc[i-6:i-1].min() - 1.5 * micro_atr
+sl_short = df['high'].iloc[i-6:i-1].max() + 1.5 * micro_atr
+"""
+        diags, _ = analyze_code(code)
+        assert not any(d['code'] == 'T010' for d in diags), f"Causal past slice min/max must not trigger T010: {diags}"
+
+    def test_eval_set_and_train_dict_keys_exempt_from_f002_and_t010(self):
+        code = """
+from xgboost import XGBClassifier
+from sklearn.preprocessing import LabelEncoder
+X = data_dictionary["train_features"].to_numpy()
+y = data_dictionary["train_labels"].to_numpy()[:, 0]
+le = LabelEncoder()
+y = le.fit_transform(y)
+test_features = data_dictionary["test_features"].to_numpy()
+test_labels = data_dictionary["test_labels"].to_numpy()[:, 0]
+eval_set = [(test_features, test_labels)]
+model = XGBClassifier()
+model.fit(X=X, y=y, eval_set=eval_set)
+"""
+        diags, _ = analyze_code(code)
+        assert not any(d['code'] in ('F002', 'T010') for d in diags), f"XGBoost eval_set and train_labels fit must not trigger F002/T010: {diags}"
+
+    def test_t013_allows_ohlcv_and_lagged_resample(self):
+        code = """
+import pandas as pd
+ohlcv = {'open': 'first', 'high': 'max', 'low': 'min', 'close': 'last', 'volume': 'sum'}
+bars = trades['price'].resample('1h').ohlc()
+bars_dict = df.resample('1h', on='date').agg(ohlcv)
+lagged = df.resample('1h').mean().shift(1)
+"""
+        diags, _ = analyze_code(code)
+        assert not any(d['code'] == 'T013' for d in diags), f"OHLCV / lagged resample must not trigger T013: {diags}"
+
+    def test_t017_no_substring_collision_on_y_or_win(self):
+        code = """
+summary_qty = trades.groupby('symbol')['qty'].sum()
+summary_eq = trades.groupby('strategy')['equity'].mean()
+summary_win = bars.groupby('symbol')['window_size'].mean()
+"""
+        diags, _ = analyze_code(code)
+        assert not any(d['code'] == 'T017' for d in diags), f"Columns containing 'y' or 'win' substrings must not trigger T017: {diags}"
+
+    def test_recursive_functions_do_not_overflow_flow_engine(self):
+        code = """
+class Exchange:
+    def fetch_markets(self, depth=0):
+        if depth > 2:
+            return []
+        return self.fetch_markets(depth + 1)
+    def a(self):
+        return self.b()
+    def b(self):
+        return self.a()
+"""
+        diags, _ = analyze_code(code)
+        assert isinstance(diags, list)
+
+    def test_t010_ignores_addition_offset_with_min_max(self):
+        code = """
+csum_min = csum_df["sum"].min() + starting_balance
+csum_max = csum_df["sum"].max() + starting_balance
+"""
+        diags, _ = analyze_code(code)
+        assert not any(d['code'] == 'T010' for d in diags), f"Adding balance offset to min/max is not scaling: {diags}"
+
+    def test_freqai_target_prefix_allowed_for_target_construction_but_caught_if_leaked(self):
+        clean_code = """
+dataframe["&-s_close"] = dataframe["close"].shift(-10).rolling(10).mean() / dataframe["close"] - 1
+dataframe["&s-up_or_down"] = np.where(dataframe["close"].shift(-10) > dataframe["close"], "up", "down")
+"""
+        diags, _ = analyze_code(clean_code)
+        assert not any(d['code'] in ('T001', 'F001') for d in diags), f"FreqAI target construction should not fire T001/F001: {diags}"
+
+        leaked_code = """
+dataframe["&-s_close"] = dataframe["close"].shift(-10) / dataframe["close"] - 1
+X = dataframe[["&-s_close", "close"]]
+y = dataframe["&-s_close"]
+model.fit(X, y)
+"""
+        leak_diags, _ = analyze_code(leaked_code)
+        assert any(d['code'] == 'F001' for d in leak_diags), f"FreqAI target leaked into features X must fire F001: {leak_diags}"
+
+    def test_exact_y_column_overlap_in_features_fires_c002(self):
+        code = """
+import pandas as pd
+df = pd.DataFrame({'AlphaScore': [0, 1] * 10, 'SMA': range(20)})
+X = df[['AlphaScore', 'SMA']]
+y = df['AlphaScore']
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'C002' for d in diags), f"Shared column between y and X must fire C002: {diags}"
+
+    def test_post_trade_outcome_column_selection_fires_c003(self):
+        code = """
+X = df[['Feature_RSI', 'Stop_Loss_Hit']]
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'C003' and d['severity'] == 'warning' for d in diags), f"Stop_Loss_Hit in X must fire C003 warning: {diags}"
+
+    def test_unshifted_expanding_before_split_fires_t004(self):
+        code = """
+import pandas as pd
+df = pd.DataFrame({'Price': [10.0 + i for i in range(100)]})
+df['Expanding_Avg'] = df['Price'].expanding().mean()
+train = df.iloc[:60]
+test = df.iloc[60:]
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T004' for d in diags), f"Unshifted expanding before split must fire T004: {diags}"
+
+    def test_kfold_shuffle_on_range_dataframe_fires_t020_warning(self):
+        code = """
+import pandas as pd
+from sklearn.model_selection import KFold
+df = pd.DataFrame({'Feat': range(100), 'Target': [0, 1] * 50})
+cv = KFold(n_splits=5, shuffle=True, random_state=42)
+"""
+        diags, _ = analyze_code(code)
+        assert any(d['code'] == 'T020' and d['severity'] == 'warning' for d in diags), f"Shuffled KFold on range DataFrame must fire T020 warning: {diags}"
+
+    def test_heuristic_caveat_printed_in_format_output(self, capsys):
+        from pycheck.analyzer import format_output
+        code = "csum = df['x'].resample('1h').mean()\n"
+        diags, lines = analyze_code(code)
+        format_output("sample.py", diags, lines)
+        out = capsys.readouterr().out
+        assert "heuristic check" in out and "Caution: heuristic rule(s)" in out
+
+
+
 
 

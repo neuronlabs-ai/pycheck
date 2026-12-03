@@ -14,7 +14,7 @@ pycheck:
     - pip install pycheck-neuron
   script:
     # Run PyCheck and generate both the GitLab Code Quality artifact and job trace summary
-    - pycheck . --gitlab --output gl-codequality.json
+    - pycheck . --gitlab --output gl-codequality.json --require-files
   artifacts:
     reports:
       codequality: gl-codequality.json

@@ -7,6 +7,7 @@ causal confusion, and uncertainty bugs in Python ML scripts.
 import ast
 import sys
 import json
+import tokenize
 from typing import List, Tuple, Optional, Set
 
 from pycheck.rules import ALL_RULES, RULES_BY_CODE, AnalysisContext, Diagnostic
@@ -105,6 +106,12 @@ def parse_suppressions(source_lines: List[str]) -> dict:
                 suppressions.setdefault(lineno + 1, set()).update(codes)
     return suppressions
 
+
+def _ast_column_to_character_column(source_line: str, byte_column: int) -> int:
+    """Convert CPython's UTF-8 byte offset to a Unicode character offset."""
+    prefix = source_line.encode('utf-8')[:max(0, byte_column)]
+    return len(prefix.decode('utf-8', errors='ignore'))
+
 def analyze_code(source: str, filepath: str = "<string>",
                  ignore: Optional[Set[str]] = None,
                  select: Optional[Set[str]] = None) -> Tuple[List[dict], List[str]]:
@@ -141,7 +148,7 @@ def analyze_code(source: str, filepath: str = "<string>",
     seen = set()
     unique = []
     for d in all_diagnostics:
-        key = (d.line, d.code)
+        key = (d.line, d.col, d.code, d.message)
         if key not in seen:
             seen.add(key)
             line_suppressed = suppressed_map.get(d.line, set())
@@ -150,6 +157,8 @@ def analyze_code(source: str, filepath: str = "<string>",
                     continue
                 if select is not None and d.code not in select:
                     continue
+                if 1 <= d.line <= len(source_lines):
+                    d.col = _ast_column_to_character_column(source_lines[d.line - 1], d.col)
                 unique.append(d)
     
     # Sort by line number
@@ -165,28 +174,49 @@ def analyze_file(filepath: str,
     Analyze a Python (.py) or Jupyter notebook (.ipynb) file for ML safety issues.
     Returns (diagnostics_list, source_lines).
     """
-    if filepath.endswith('.ipynb'):
-        with open(filepath, 'r', encoding='utf-8') as f:
+    if filepath.lower().endswith('.ipynb'):
+        with open(filepath, 'r', encoding='utf-8-sig') as f:
             nb = json.load(f)
         code_lines = []
-        for cell in nb.get('cells', []):
+        line_origins = {}
+        combined_line = 1
+        for cell_index, cell in enumerate(nb.get('cells', [])):
             if cell.get('cell_type') == 'code':
                 raw = cell.get('source', [])
                 if isinstance(raw, str):
                     raw = raw.splitlines(True)
-                for line in raw:
+                for cell_line, line in enumerate(raw, start=1):
                     s_line = line.strip()
                     if s_line.startswith('%') or s_line.startswith('!'):
                         code_lines.append(f"# {line}")
                     else:
                         code_lines.append(line)
+                    line_origins[combined_line] = (cell_index, cell_line)
+                    combined_line += line.count('\n')
                 code_lines.append('\n')
+                combined_line += 1
         source = "".join(code_lines)
     else:
-        with open(filepath, 'r', encoding='utf-8') as f:
+        # Honor Python source encoding cookies and UTF-8 BOMs (PEP 263).
+        with tokenize.open(filepath) as f:
             source = f.read()
-    
-    return analyze_code(source, filepath=filepath, ignore=ignore, select=select)
+
+    try:
+        diagnostics, source_lines = analyze_code(source, filepath=filepath, ignore=ignore, select=select)
+    except SyntaxError as error:
+        if filepath.lower().endswith('.ipynb'):
+            origin = line_origins.get(error.lineno or 1)
+            if origin:
+                error.notebook_cell, error.notebook_cell_line = origin
+        raise
+
+    if filepath.lower().endswith('.ipynb'):
+        for diagnostic in diagnostics:
+            origin = line_origins.get(diagnostic['line'])
+            if origin:
+                diagnostic['notebook_cell'], diagnostic['notebook_cell_line'] = origin
+
+    return diagnostics, source_lines
 
 
 def format_output(filepath: str, diagnostics: List[dict], source_lines: List[str],
@@ -211,7 +241,7 @@ def format_output(filepath: str, diagnostics: List[dict], source_lines: List[str
     line_sep = "-" * 65
     
     safe_print(f"\n{header_sep}")
-    safe_print(f"  PyCheck — NEURON ML Safety Analyzer")
+    safe_print(f"  PyCheck — Python ML Safety Analyzer")
     safe_print(f"  Scanning: {filepath}")
     safe_print(f"  Rules: {len(ALL_RULES)} active")
     safe_print(f"{header_sep}\n")
@@ -228,7 +258,11 @@ def format_output(filepath: str, diagnostics: List[dict], source_lines: List[str
         # Color-like severity prefix
         severity_label = d['severity'].upper()
         safe_print(f"  {severity_label}[{d['code']}]: {d['message']}")
-        safe_print(f"  --> {filepath}:{line_num}:{d['col']}")
+        if 'notebook_cell' in d:
+            location = f"{filepath} — cell {d['notebook_cell'] + 1}, line {d['notebook_cell_line']}:{d['col']}"
+        else:
+            location = f"{filepath}:{line_num}:{d['col']}"
+        safe_print(f"  --> {location}")
         
         if 0 < line_num <= len(source_lines):
             line_text = source_lines[line_num - 1]
@@ -238,16 +272,24 @@ def format_output(filepath: str, diagnostics: List[dict], source_lines: List[str
         
         if 'help' in d:
             safe_print(f"       help: {d['help']}")
-        
+
+        if d.get('confidence') in ('medium', 'low'):
+            safe_print(
+                f"       note: heuristic check ({d['confidence']} confidence) — "
+                f"may be a false positive depending on split/domain context; inspect closely or use # pycheck: ignore[{d['code']}]"
+            )
+
         safe_print("")
-    
+
+    heuristic_codes = sorted({d['code'] for d in diagnostics if d.get('confidence') in ('medium', 'low')})
     safe_print(f"{line_sep}")
     safe_print(f"  Summary: {len(errors)} error(s), {len(warnings)} warning(s), {len(infos)} info(s)")
     if errors:
-        safe_print(f"  These {len(errors)} error(s) would be COMPILE-TIME ERRORS in NEURON")
+        safe_print(f"  Review these {len(errors)} error-level finding(s) before relying on this pipeline")
     elif warnings:
-        safe_print(f"  These {len(warnings)} temporal issue(s) are guarded at compile-time in NEURON")
-    safe_print(f"  Python detected: 0 of these issues at runtime.")
-    safe_print(f"  --> NEURON Zero-Leakage Language: https://github.com/neuronlabs-ai/neuron-lang")
+        safe_print(f"  Review these {len(warnings)} warning-level finding(s)")
+    if heuristic_codes:
+        joined = ", ".join(heuristic_codes)
+        safe_print(f"  Caution: heuristic rule(s) [{joined}] can flag valid code in non-ML/reporting contexts — verify flagged lines closely.")
     safe_print(f"  --> PyCheck Documentation & CI/CD: https://github.com/neuronlabs-ai/pycheck")
     safe_print(f"{line_sep}\n")

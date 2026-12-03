@@ -1,86 +1,117 @@
-name: 'PyCheck — Time-Series Safety & Invariant Gatekeeper'
-description: 'Zero-lookahead invariant verification, causal isolation, and tamper-evident audit certificates for quantitative trading pipelines'
-author: 'Neuron Labs'
+name: PyCheck
+description: Analyze Python and notebook code for ML data leakage and safety issues.
+author: Fayo Ibrahim
 branding:
-  icon: 'shield'
-  color: 'emerald'
+  icon: shield
+  color: blue
 
 inputs:
   path:
-    description: 'Path or directory to scan for temporal and causal invariants'
+    description: File or directory to scan.
     required: false
     default: '.'
+  python-version:
+    description: Python version used to run PyCheck. Defaults to the latest available Python 3 release.
+    required: false
+    default: '3.x'
   fail-on-warning:
-    description: 'Fail the action if warnings are detected (default fails only on critical errors)'
+    description: Fail the job when warning-level findings are present.
     required: false
     default: 'false'
   sarif:
-    description: 'Export SARIF v2.1.0 report to upload to GitHub Code Scanning'
+    description: Generate a SARIF v2.1.0 report.
     required: false
     default: 'true'
   sarif-file:
-    description: 'Output filename for SARIF results'
+    description: SARIF output path, relative to the workspace.
     required: false
-    default: 'pycheck-results.sarif'
+    default: pycheck-results.sarif
+  upload-sarif:
+    description: Upload SARIF to GitHub code scanning. Requires security-events: write and an eligible repository.
+    required: false
+    default: 'false'
   audit:
-    description: 'Generate Proof-of-Causality™ Audit Certificate (exit code 0 for verified pass)'
+    description: Generate a static-analysis audit report.
     required: false
     default: 'false'
   html-report:
-    description: 'Output path for publication-grade HTML audit certificate (e.g., audit-certificate.html)'
+    description: Optional path for a printable HTML report.
     required: false
     default: ''
   firm-name:
-    description: 'Firm / Fund name for watermarked audit certificate'
+    description: Optional project label shown in the HTML report.
     required: false
     default: ''
-  license-key:
-    description: 'Enterprise / Team license key for air-gapped verified tier'
-    required: false
-    default: ''
+
+outputs:
+  sarif-file:
+    description: Path of the generated SARIF report.
+    value: ${{ inputs.sarif-file }}
 
 runs:
-  using: 'composite'
+  using: composite
   steps:
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v7
       with:
-        python-version: '3.11'
+        python-version: ${{ inputs.python-version }}
 
-    - name: Install PyCheck
+    - name: Install PyCheck from this action
       shell: bash
-      run: pip install pycheck-neuron
+      env:
+        PYCHECK_ACTION_PATH: ${{ github.action_path }}
+      run: python -m pip install --no-deps --force-reinstall "$PYCHECK_ACTION_PATH"
 
-    - name: Activate License (if provided)
-      shell: bash
-      if: ${{ inputs.license-key != '' }}
-      run: |
-        python -m pycheck --activate-license "${{ inputs.license-key }}"
-
-    - name: Run PyCheck Invariant Verification
+    - name: Validate SARIF upload settings
+      if: ${{ inputs.upload-sarif == 'true' && inputs.sarif != 'true' }}
       shell: bash
       run: |
-        CMD="python -m pycheck '${{ inputs.path }}' --github-actions"
-        
-        if [ "${{ inputs.sarif }}" = "true" ]; then
-          CMD="$CMD --sarif -o '${{ inputs.sarif-file }}'"
-        fi
-        
-        if [ "${{ inputs.audit }}" = "true" ]; then
-          CMD="$CMD --audit"
-        fi
-        
-        if [ -n "${{ inputs.html-report }}" ]; then
-          CMD="$CMD --html '${{ inputs.html-report }}'"
-        fi
-        
-        if [ -n "${{ inputs.firm-name }}" ]; then
-          CMD="$CMD --firm '${{ inputs.firm-name }}'"
-        fi
-        
-        if [ "${{ inputs.fail-on-warning }}" != "true" ]; then
-          CMD="$CMD --quiet"
-        fi
-        
-        echo "Executing: $CMD"
-        eval $CMD
+        echo "upload-sarif requires sarif=true." >&2
+        exit 2
+
+    - name: Analyze with PyCheck
+      id: analyze
+      shell: bash
+      env:
+        PYCHECK_PATH: ${{ inputs.path }}
+        PYCHECK_FAIL_ON_WARNING: ${{ inputs.fail-on-warning }}
+        PYCHECK_SARIF: ${{ inputs.sarif }}
+        PYCHECK_SARIF_FILE: ${{ inputs.sarif-file }}
+        PYCHECK_AUDIT: ${{ inputs.audit }}
+        PYCHECK_HTML_REPORT: ${{ inputs.html-report }}
+        PYCHECK_FIRM_NAME: ${{ inputs.firm-name }}
+      run: |
+        python - <<'PY'
+        import os
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        args = [os.environ.get("PYCHECK_PATH") or ".", "--github-actions", "--require-files"]
+        sarif_file = os.environ.get("PYCHECK_SARIF_FILE") or "pycheck-results.sarif"
+
+        if os.environ.get("PYCHECK_SARIF", "true").lower() == "true":
+            Path(sarif_file).parent.mkdir(parents=True, exist_ok=True)
+            args.extend(["--sarif-output", sarif_file])
+        if os.environ.get("PYCHECK_FAIL_ON_WARNING", "false").lower() == "true":
+            args.append("--fail-on-warning")
+        if os.environ.get("PYCHECK_AUDIT", "false").lower() == "true":
+            args.append("--audit")
+        html_report = os.environ.get("PYCHECK_HTML_REPORT", "")
+        if html_report:
+            Path(html_report).parent.mkdir(parents=True, exist_ok=True)
+            args.extend(["--html", html_report])
+        firm_name = os.environ.get("PYCHECK_FIRM_NAME", "")
+        if firm_name:
+            args.extend(["--firm", firm_name])
+
+        result = subprocess.run([sys.executable, "-m", "pycheck", *args], check=False)
+        raise SystemExit(result.returncode)
+        PY
+
+    - name: Upload SARIF to GitHub code scanning
+      if: ${{ always() && inputs.upload-sarif == 'true' && inputs.sarif == 'true' && steps.analyze.outcome != 'skipped' && hashFiles(inputs.sarif-file) != '' }}
+      uses: github/codeql-action/upload-sarif@v4
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: pycheck

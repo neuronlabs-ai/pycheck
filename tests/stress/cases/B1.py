@@ -4,7 +4,7 @@
 # accept: 
 # allow: 
 # xfail: 
-# desc: shift offset via variable
+# desc: shift offset via variable into a feature column
 
 k = -1
-df['y'] = df['close'].shift(k)
+df['future_feature'] = df['close'].shift(k)

@@ -8,4 +8,4 @@
 
 import polars as pl
 
-q = lf.with_columns(pl.col('close').shift(-1).alias('y'))
+q = lf.with_columns(pl.col('close').shift(-1).alias('future_feature'))

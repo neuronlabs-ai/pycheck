@@ -1,9 +1,9 @@
 # id: N0_readme_headline
-# kind: leak
-# expect: T001
+# kind: clean
+# expect: NONE
 # accept: 
 # allow: 
 # xfail: 
-# desc: README headline example, verbatim
+# desc: Conventional target column construction is allowed on its own
 
 df['target'] = df['close'].shift(-1)

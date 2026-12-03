@@ -4,6 +4,6 @@
 # accept: 
 # allow: 
 # xfail: 
-# desc: literal shift(-1)
+# desc: literal negative shift into a feature column
 
-df['y'] = df['close'].shift(-1)
+df['future_feature'] = df['close'].shift(-1)

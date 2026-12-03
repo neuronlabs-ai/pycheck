@@ -4,8 +4,8 @@
 # accept: 
 # allow: 
 # xfail:
-# desc: label only reaches fit() as y
+# desc: shifted target column only reaches fit() as y
 
-label = df['close'].shift(-1)
+df['target'] = df['close'].shift(-1)
 X = df[['lag1', 'lag2']]
-model.fit(X, label)
+model.fit(X, df['target'])

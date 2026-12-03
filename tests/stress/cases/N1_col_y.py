@@ -1,9 +1,9 @@
 # id: N1_col_y
-# kind: leak
-# expect: T001
+# kind: clean
+# expect: NONE
 # accept: 
 # allow: 
 # xfail: 
-# desc: df['y'] = shift(-1) is flagged
+# desc: df['y'] = shift(-1) creates a target column
 
 df['y'] = df['close'].shift(-1)

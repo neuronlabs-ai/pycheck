@@ -79,8 +79,8 @@ def test_audit_fails_when_leak_detected(tmp_path):
     f = tmp_path / "leaky.py"
     f.write_text("df['feature'] = df['close'].shift(-1)\n")
     r = run(str(f), "--audit")
-    assert "VERIFIED PASS" not in r.stdout
-    assert "AUDIT FAILED" in r.stdout
+    assert "NO ERROR OR WARNING FINDINGS" not in r.stdout
+    assert "ERROR FINDINGS DETECTED" in r.stdout
     assert r.returncode == 1
 
 
@@ -88,7 +88,7 @@ def test_audit_passes_clean_file(tmp_path):
     f = tmp_path / "clean.py"
     f.write_text("df['lag1'] = df['close'].shift(1)\n")
     r = run(str(f), "--audit")
-    assert "VERIFIED PASS" in r.stdout and r.returncode == 0
+    assert "NO ERROR OR WARNING FINDINGS" in r.stdout and r.returncode == 0
 
 
 def test_audit_rule_count_matches_rule_list(tmp_path):
@@ -104,7 +104,7 @@ def test_audit_not_pass_when_code_is_opaque(tmp_path):
     f = tmp_path / "opaque.py"
     f.write_text("df['feat5'] = eval(\"df['close'].shift(-1)\")\n")
     r = run(str(f), "--audit")
-    assert "VERIFIED PASS" not in r.stdout
+    assert "NO ERROR OR WARNING FINDINGS" not in r.stdout
     assert "UNVERIFIABLE" in r.stdout
     assert r.returncode == 3
 
@@ -123,7 +123,7 @@ def test_audit_unverifiable_on_dynamic_constructs(tmp_path, dynamic_snippet):
     f = tmp_path / "dynamic_case.py"
     f.write_text(dynamic_snippet)
     r = run(str(f), "--audit")
-    assert "VERIFIED PASS" not in r.stdout
+    assert "NO ERROR OR WARNING FINDINGS" not in r.stdout
     assert "UNVERIFIABLE" in r.stdout
     assert r.returncode == 3
 
@@ -135,14 +135,14 @@ def test_audit_unverifiable_when_local_import_unscanned(tmp_path):
     train.write_text("import helper\nx = 1\n")
     # Auditing only train.py must report UNVERIFIABLE because helper.py was not scanned
     r = run(str(train), "--audit")
-    assert "VERIFIED PASS" not in r.stdout
+    assert "NO ERROR OR WARNING FINDINGS" not in r.stdout
     assert "UNVERIFIABLE - UNSCANNED LOCAL IMPORTS" in r.stdout
     assert "helper.py" in r.stdout
     assert r.returncode == 3
 
     # Auditing the entire directory must scan helper.py, catch the leak, and fail
     r_dir = run(str(tmp_path), "--audit")
-    assert "AUDIT FAILED" in r_dir.stdout
+    assert "ERROR FINDINGS DETECTED" in r_dir.stdout
     assert r_dir.returncode == 1
 
 
@@ -151,7 +151,7 @@ def test_audit_passes_third_party_only(tmp_path):
     f = tmp_path / "tp_clean.py"
     f.write_text("import pandas as pd\nimport numpy as np\nfrom sklearn.linear_model import Ridge\nx = 1\n")
     r = run(str(f), "--audit")
-    assert "VERIFIED PASS" in r.stdout
+    assert "NO ERROR OR WARNING FINDINGS" in r.stdout
     assert r.returncode == 0
 
 
@@ -161,7 +161,7 @@ def test_audit_passes_clean_multifile_project(tmp_path):
     train = tmp_path / "train.py"
     train.write_text("from helper import get_lag\ndf = 1\n")
     r = run(str(tmp_path), "--audit")
-    assert "VERIFIED PASS" in r.stdout
+    assert "NO ERROR OR WARNING FINDINGS" in r.stdout
     assert r.returncode == 0
 
 
@@ -218,7 +218,7 @@ def test_audit_unverifiable_on_syntax_error(tmp_path):
     f = tmp_path / "syntax_err.py"
     f.write_text("def broken_code(\n")
     r = run(str(f), "--audit")
-    assert "AUDIT FAILED" not in r.stdout
+    assert "ERROR FINDINGS DETECTED" not in r.stdout
     assert "UNVERIFIABLE - SYNTAX ERROR" in r.stdout
     assert r.returncode == 3
 
@@ -350,7 +350,7 @@ def log_step(name):
     return vars()
 """)
     r = run(str(f), "--audit")
-    assert "[VERIFIED PASS]" in r.stdout
+    assert "[NO ERROR OR WARNING FINDINGS]" in r.stdout
     assert r.returncode == 0
 
 
