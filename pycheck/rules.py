@@ -837,6 +837,10 @@ class T010_FitBeforeSplit(Rule):
         if isinstance(node, ast.Name):
             return any(m in node.id.lower() for m in train_markers)
         if isinstance(node, ast.Subscript):
+            if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+                key = node.slice.value.lower()
+                if any(m in key for m in train_markers) and not any(t in key for t in ('test', 'val', 'full', 'all')):
+                    return True
             return self._is_train_data(node.value, ctx)
         if isinstance(node, ast.Attribute):
             return self._is_train_data(node.value, ctx)

@@ -197,6 +197,9 @@ class TestT010:
     def test_silent_on_transform(self):
         _check(T010_FitBeforeSplit(), "X = scaler.transform(X_test)", expect_hit=False)
 
+    def test_silent_on_split_dict_train_key(self):
+        _check(T010_FitBeforeSplit(), "dd['train_features'] = pipeline.fit_transform(dd['train_features'])", expect_hit=False)
+
 
 class TestT011:
     def test_fires_on_standard_scaler(self):
