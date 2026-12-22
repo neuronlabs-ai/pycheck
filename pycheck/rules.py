@@ -900,8 +900,8 @@ class T010_FitBeforeSplit(Rule):
                 parent = getattr(node, 'parent', None)
                 if parent is not None and isinstance(parent, ast.BinOp):
                     # Z-score / variance scaling: / std()
-                    if isinstance(parent.op, ast.Div) and node.func.attr in ('std', 'var'):
-                        if self._is_performance_metric(node):
+                    if node.func.attr in ('std', 'var') and isinstance(parent.op, ast.Div):
+                        if self._is_performance_metric(node) or self._is_plot_context(node):
                             return []
                         return [Diagnostic(
                             node.lineno, node.col_offset, self.severity, self.code,
@@ -910,7 +910,7 @@ class T010_FitBeforeSplit(Rule):
                             confidence="medium")]
                     # Min-Max scaling: / (max - min), x - x.min(), or / max() (ignore + offset)
                     if node.func.attr in ('min', 'max') and isinstance(parent.op, (ast.Sub, ast.Div)):
-                        if self._is_performance_metric(node):
+                        if self._is_performance_metric(node) or self._is_plot_context(node):
                             return []
                         return [Diagnostic(
                             node.lineno, node.col_offset, self.severity, self.code,
@@ -919,7 +919,7 @@ class T010_FitBeforeSplit(Rule):
                             confidence="medium")]
                     # Demean: x - x.mean() (when not part of a division by std)
                     if node.func.attr == 'mean' and isinstance(parent.op, ast.Sub):
-                        if self._is_performance_metric(node):
+                        if self._is_performance_metric(node) or self._is_plot_context(node):
                             return []
                         grandparent = getattr(parent, 'parent', None)
                         if not (grandparent is not None and isinstance(grandparent, ast.BinOp) and isinstance(grandparent.op, ast.Div)):
@@ -997,6 +997,8 @@ class T010_FitBeforeSplit(Rule):
                             'parser', 'formatter', 'logger', 'handler'}
             if obj_name and obj_name.lower() in safe_objects:
                 return []
+            if self._is_label_encoder_object(node.func.value, obj_name, ctx):
+                return []
 
             # If arguments are contaminated, Flow engine F002 emits specific data contamination diagnostics
             if ctx is not None and hasattr(ctx, 'test_contaminated_vars'):
@@ -1056,6 +1058,29 @@ class T010_FitBeforeSplit(Rule):
                     ".fit_transform() on full dataset leaks test statistics into training",
                     "Use .fit(X_train).transform(X_train), then .transform(X_test) separately")]
         return []
+
+    def _is_plot_context(self, node) -> bool:
+        """Check if a manual scaling/normalization expression sits inside a plotting helper."""
+        cur = node
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fname = cur.name.lower()
+                if fname.startswith('plot') or fname.endswith('_plot'):
+                    return True
+            cur = getattr(cur, 'parent', None)
+        return False
+
+    def _is_label_encoder_object(self, target_node, obj_name, ctx) -> bool:
+        """LabelEncoder maps discrete class label names to integers rather than leaking numeric distribution stats."""
+        if obj_name and obj_name.lower() in ('le', 'label_encoder', 'labelencoder'):
+            return True
+        if ctx is not None and isinstance(target_node, ast.Name) and getattr(ctx, 'assignments', None):
+            rhs = ctx.assignments.get(target_node.id)
+            if isinstance(rhs, ast.Call):
+                cname = getattr(rhs.func, 'id', getattr(rhs.func, 'attr', ''))
+                if cname == 'LabelEncoder':
+                    return True
+        return False
 
     def _is_simulation_output(self, node, ctx=None):
         """Check if a value comes from Monte Carlo simulation, bootstrap, or model predictions."""

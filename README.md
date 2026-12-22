@@ -9,6 +9,30 @@ pip install pycheck-neuron
 pycheck my_strategy.py
 ```
 
+### Add to GitHub Actions in 30 Seconds (SARIF Code Scanning)
+
+```yaml
+- uses: neuronlabs-ai/pycheck@main
+  with:
+    path: .
+    sarif: true
+    upload-sarif: true # Requires security-events: write
+```
+
+---
+
+## Verified Examples from Public Quant Codebases
+
+Running PyCheck statically (no strategy execution or market data needed) across public quantitative finance repositories (`fastquant`, `freqtrade`, `freqtrade_strategies`, `quant_trading_jesuistm`) flags concrete, manually verified leakage bugs:
+
+| Rule | Public Pattern Flagged | Why It Corrupts Evaluation |
+| :--- | :--- | :--- |
+| **`T001`** | `df['High'].shift(-1) <= df['High']` and `df['Close'].shift(-1) <= df['Close']` inside signal conditions | Next-bar highs/closes decide entries on the current bar |
+| **`T010`** | `min_max_scaler.fit_transform(x)` inside full-history indicator population (`wtc.py`) | Future global min/max extremes bleed backward into historical indicator values |
+| **`T010`** | `(df.pct_change() / df.pct_change().std()) < sigma` in full-dataset outlier filtering (`fastquant`) | Uses full-sample standard deviation computed across future + past rows |
+
+*(Heuristic checks emit `[confidence: medium]` caveats, and v1.2.3 exempts train-partition dict keys like `dd['train_features']`, `LabelEncoder` class mapping, and `plot_*` visualization helpers to keep noise low.)*
+
 ---
 
 ## The Problem It Solves

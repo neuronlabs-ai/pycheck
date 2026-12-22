@@ -4,6 +4,14 @@ All notable changes to `pycheck-neuron` are documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.2.3] — 2026-12-22
+
+### Fixed
+- **Field-Tested `T010` Precision Hardening (Real Quant & ML Repos)**:
+  - Recognized dictionary train-split subscript keys (e.g., `dd['train_features']`) in `_is_train_data` so Freqtrade FreqAI and dict-partitioned pipelines do not trigger false-positive `T010` errors.
+  - Exempted `LabelEncoder` (`le.fit_transform(...)`) discrete class-name encoding and plotting helpers (`def plot_...`) from `T010` numeric distribution leakage warnings.
+- Added verified real-repo findings and 30-second GitHub Actions SARIF quickstart to `README.md`.
+
 ## [1.2.2] — 2026-12-03
 
 ### Added

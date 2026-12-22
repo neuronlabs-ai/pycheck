@@ -200,6 +200,19 @@ class TestT010:
     def test_silent_on_split_dict_train_key(self):
         _check(T010_FitBeforeSplit(), "dd['train_features'] = pipeline.fit_transform(dd['train_features'])", expect_hit=False)
 
+    def test_silent_on_label_encoder_and_plot_helper(self):
+        code = """
+from sklearn.preprocessing import LabelEncoder
+le = LabelEncoder()
+labels_after = le.fit_transform(labels_before)
+
+def plot_network(df):
+    d1 = df['BTC'] / df['BTC'].max()
+    d1.plot()
+"""
+        diags, _ = analyze_code(code)
+        assert not any(d['code'] == 'T010' for d in diags), f"LabelEncoder and plot_* helpers should not emit T010: {diags}"
+
 
 class TestT011:
     def test_fires_on_standard_scaler(self):
