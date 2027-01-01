@@ -416,3 +416,58 @@ date = trade.get('entry_date')
 cv = KFold(n_splits=5)
 """
         _check(T012_KFoldTimeSeries(), code, expect_hit=True)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  9. IMPORT INDEXING PERFORMANCE & ENCODING MISMATCH DIAGNOSTIC
+# ═══════════════════════════════════════════════════════════════
+
+class TestImportIndexingAndEncoding:
+    """Prevent O(N^3) import-graph hangs and report encoding mismatches clearly."""
+
+    def test_cyclic_import_graph_with_inheritance_terminates_fast(self, tmp_path):
+        import time
+        from pycheck.analyzer import analyze_file
+
+        # Build a dense cyclic package with class inheritance that used to blow up
+        # _index_imported_functions via repeated per-import ast.walk(base_cls) loops.
+        n_mods = 14
+        for i in range(n_mods):
+            nxt = (i + 1) % n_mods
+            prv = (i - 1) % n_mods
+            (tmp_path / f"mod_{i}.py").write_text(
+                f"from mod_{nxt} import Class{nxt}\n"
+                f"from mod_{prv} import Class{prv}\n"
+                f"class Base{i}:\n"
+                f"    def helper_{i}(self, x):\n"
+                f"        return x\n"
+                f"class Class{i}(Base{i}):\n"
+                f"    def run_{i}(self, df):\n"
+                f"        return df\n",
+                encoding="utf-8",
+            )
+
+        t0 = time.perf_counter()
+        diags, _ = analyze_file(str(tmp_path / "mod_0.py"))
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 3.0, f"Cyclic import indexing took too long: {elapsed:.2f}s"
+        assert isinstance(diags, list)
+
+    def test_encoding_mismatch_emits_pycheck_encoding(self, tmp_path):
+        import json, os, subprocess, sys
+
+        bad_file = tmp_path / "bad_gbk.py"
+        # Header claims gbk, but body contains invalid gbk byte sequence (0xac alone / mojibake)
+        bad_file.write_bytes(b'#coding:gbk\r\n"""\xef\xbf\xbd\xef\xbf\xbd\xd4\xb9\xac"""\r\nx = 1\r\n')
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.path.dirname(os.path.dirname(__file__))
+        res = subprocess.run(
+            [sys.executable, "-m", "pycheck", str(bad_file), "--json", "--quiet"],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        assert res.returncode == 1
+        data = json.loads(res.stdout)
+        diags = next(iter(data.values()))
+        assert any(d.get("code") == "PYCHECK_ENCODING" for d in diags), diags
+

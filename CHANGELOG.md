@@ -4,6 +4,19 @@ All notable changes to `pycheck-neuron` are documented here.
 
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [1.2.4] — 2027-01-01
+
+### Fixed
+- **Large Multi-File Repo Performance (`pycheck/flow.py`)**:
+  - Added a bounded per-file AST + symbol summary cache (`_MODULE_SYMBOL_CACHE`, keyed by `(norm_path, mtime_ns, size)`, capped at 2,000 entries) so shared modules are parsed once across large scans.
+  - Moved class-inheritance resolution out of the per-import loop so it executes once per root file with a cached method lookup, eliminating `O(N * C^2)` blowups on dense cyclic repos.
+  - Added recursion depth (`_max_depth=4`) and visited-file fan-out (`_max_files=60`) guards to `_index_imported_functions()`. Reduced full-repo scans like `cabbage-trading-machine` (792 `.py` files) from >9-minute hangs to ~35s.
+- **PEP 263 Encoding Mismatch Reporting (`pycheck/cli.py`, `pycheck/sarif.py`)**:
+  - Added dedicated `UnicodeDecodeError` handling emitting a structured `PYCHECK_ENCODING` error diagnostic (also registered in SARIF v2.1.0) with actionable byte-range and `# coding:` fix guidance instead of a generic `PYCHECK_ENGINE` crash.
+
+### Added
+- Regression tests in `tests/test_regression.py` covering cyclic inheritance import graphs and mismatched PEP 263 encoding headers.
+
 ## [1.2.3] — 2026-12-22
 
 ### Fixed

@@ -9,8 +9,13 @@ import os
 import json
 import hashlib
 import tokenize
-from typing import Dict, Set, List, Optional, Tuple
+from typing import Any, Dict, Set, List, Optional, Tuple
 from pycheck.rules import Diagnostic
+
+
+# Cache parsed AST + symbol summary keyed by (normalized_path, mtime_ns, size)
+# so scanning large multi-file repos does not re-parse shared modules N times.
+_MODULE_SYMBOL_CACHE: Dict[Tuple[str, int, int], Tuple[ast.AST, Dict[str, Any]]] = {}
 
 
 class TaintSource:
@@ -145,8 +150,18 @@ class TaintTracker:
                 return True
         return False
 
-    def _index_imported_functions(self, tree: ast.AST, base_dir: str, visited_files: Optional[Set[str]] = None, parsed_cache: Optional[Dict[str, ast.AST]] = None):
+    def _index_imported_functions(
+        self,
+        tree: ast.AST,
+        base_dir: str,
+        visited_files: Optional[Set[str]] = None,
+        parsed_cache: Optional[Dict[str, Tuple[ast.AST, Dict[str, Any]]]] = None,
+        _depth: int = 0,
+        _max_depth: int = 4,
+        _max_files: int = 60,
+    ):
         """Discover and index FunctionDefs and ClassDefs from locally imported modules."""
+        is_root = visited_files is None
         if visited_files is None:
             visited_files = set()
         if parsed_cache is None:
@@ -154,6 +169,9 @@ class TaintTracker:
 
         if self.filepath and self.filepath != "<string>":
             visited_files.add(os.path.normcase(os.path.abspath(self.filepath)))
+
+        if _depth > _max_depth or len(visited_files) >= _max_files:
+            return
 
         candidate_dirs = [base_dir]
         src_dir = os.path.join(base_dir, "src")
@@ -188,60 +206,96 @@ class TaintTracker:
                         targets.append((alias.asname or alias.name, parts + [alias.name], None))
 
             for alias_name, parts, specific_fn in targets:
+                if len(visited_files) >= _max_files:
+                    break
                 for c_dir in candidate_dirs:
                     rel_base = os.path.join(c_dir, *parts)
                     candidates_paths = [rel_base + ".py", os.path.join(rel_base, "__init__.py")]
                     for py_p in candidates_paths:
-                        if os.path.isfile(py_p):
-                            norm_p = os.path.normcase(os.path.abspath(py_p))
-                            mod_ast = parsed_cache.get(norm_p)
-                            if mod_ast is None:
+                        if not os.path.isfile(py_p):
+                            continue
+                        norm_p = os.path.normcase(os.path.abspath(py_p))
+                        cached = parsed_cache.get(norm_p)
+                        if cached is None:
+                            try:
+                                st = os.stat(py_p)
+                                cache_key = (norm_p, st.st_mtime_ns, st.st_size)
+                            except OSError:
+                                continue
+                            cached = _MODULE_SYMBOL_CACHE.get(cache_key)
+                            if cached is None:
                                 try:
                                     with tokenize.open(py_p) as fp:
                                         mod_ast = ast.parse(fp.read(), filename=py_p)
-                                    parsed_cache[norm_p] = mod_ast
                                 except Exception:
                                     continue
+                                mod_classes: List[Tuple[ast.ClassDef, List[ast.FunctionDef]]] = []
+                                mod_funcs: List[ast.FunctionDef] = []
+                                for node in ast.walk(mod_ast):
+                                    if isinstance(node, ast.ClassDef):
+                                        methods = [sub for sub in ast.walk(node) if isinstance(sub, ast.FunctionDef)]
+                                        mod_classes.append((node, methods))
+                                    elif isinstance(node, ast.FunctionDef):
+                                        mod_funcs.append(node)
+                                summary = {"classes": mod_classes, "funcs": mod_funcs}
+                                cached = (mod_ast, summary)
+                                if len(_MODULE_SYMBOL_CACHE) > 2000:
+                                    _MODULE_SYMBOL_CACHE.clear()
+                                _MODULE_SYMBOL_CACHE[cache_key] = cached
+                            parsed_cache[norm_p] = cached
 
-                            mod_name = parts[-1]
-                            for node in ast.walk(mod_ast):
-                                if isinstance(node, ast.ClassDef):
-                                    self.classes[node.name] = node
-                                    if alias_name and alias_name != node.name:
-                                        self.classes[alias_name] = node
-                                        self.classes[f"{alias_name}.{node.name}"] = node
-                                    if specific_fn is None or node.name == specific_fn:
-                                        for sub_node in ast.walk(node):
-                                            if isinstance(sub_node, ast.FunctionDef):
-                                                self.functions[sub_node.name] = sub_node
-                                                self.functions[f"{node.name}.{sub_node.name}"] = sub_node
-                                                if alias_name:
-                                                    self.functions[f"{alias_name}.{sub_node.name}"] = sub_node
-                                                    self.functions[f"{alias_name}.{node.name}.{sub_node.name}"] = sub_node
-                                elif isinstance(node, ast.FunctionDef):
-                                    if specific_fn is None or node.name == specific_fn:
-                                        self.functions[node.name] = node
-                                        self.functions[f"{mod_name}.{node.name}"] = node
-                                        if alias_name:
-                                            self.functions[f"{alias_name}.{node.name}"] = node
-                                            if specific_fn and alias_name != node.name:
-                                                self.functions[alias_name] = node
+                        mod_ast, summary = cached
+                        mod_name = parts[-1]
+                        for c_node, methods in summary["classes"]:
+                            self.classes[c_node.name] = c_node
+                            if alias_name and alias_name != c_node.name:
+                                self.classes[alias_name] = c_node
+                                self.classes[f"{alias_name}.{c_node.name}"] = c_node
+                            if specific_fn is None or c_node.name == specific_fn:
+                                for sub_node in methods:
+                                    self.functions[sub_node.name] = sub_node
+                                    self.functions[f"{c_node.name}.{sub_node.name}"] = sub_node
+                                    if alias_name:
+                                        self.functions[f"{alias_name}.{sub_node.name}"] = sub_node
+                                        self.functions[f"{alias_name}.{c_node.name}.{sub_node.name}"] = sub_node
 
-                            # Class inheritance resolution in imported modules
-                            for c_name, c_node in list(self.classes.items()):
-                                for base in c_node.bases:
-                                    b_name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
-                                    if b_name and b_name in self.classes:
-                                        base_cls = self.classes[b_name]
-                                        for sub_node in ast.walk(base_cls):
-                                            if isinstance(sub_node, ast.FunctionDef):
-                                                self.functions.setdefault(f"{c_name}.{sub_node.name}", sub_node)
-                                                self.functions.setdefault(sub_node.name, sub_node)
+                        for fn_node in summary["funcs"]:
+                            if specific_fn is None or fn_node.name == specific_fn:
+                                self.functions[fn_node.name] = fn_node
+                                self.functions[f"{mod_name}.{fn_node.name}"] = fn_node
+                                if alias_name:
+                                    self.functions[f"{alias_name}.{fn_node.name}"] = fn_node
+                                    if specific_fn and alias_name != fn_node.name:
+                                        self.functions[alias_name] = fn_node
 
-                            # Recursive indexing with cycle prevention
-                            if norm_p not in visited_files:
-                                visited_files.add(norm_p)
-                                self._index_imported_functions(mod_ast, os.path.dirname(norm_p), visited_files=visited_files, parsed_cache=parsed_cache)
+                        # Recursive indexing with cycle, depth, and fan-out prevention
+                        if norm_p not in visited_files and _depth < _max_depth and len(visited_files) < _max_files:
+                            visited_files.add(norm_p)
+                            self._index_imported_functions(
+                                mod_ast,
+                                os.path.dirname(norm_p),
+                                visited_files=visited_files,
+                                parsed_cache=parsed_cache,
+                                _depth=_depth + 1,
+                                _max_depth=_max_depth,
+                                _max_files=_max_files,
+                            )
+
+        # Resolve class inheritance ONCE at the top level (avoids O(N * C^2) re-walks)
+        if is_root and self.classes:
+            class_methods_cache: Dict[str, List[ast.FunctionDef]] = {}
+            for c_name, c_node in list(self.classes.items()):
+                for base in c_node.bases:
+                    b_name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
+                    if b_name and b_name in self.classes:
+                        if b_name not in class_methods_cache:
+                            class_methods_cache[b_name] = [
+                                sub_node for sub_node in ast.walk(self.classes[b_name])
+                                if isinstance(sub_node, ast.FunctionDef)
+                            ]
+                        for sub_node in class_methods_cache[b_name]:
+                            self.functions.setdefault(f"{c_name}.{sub_node.name}", sub_node)
+                            self.functions.setdefault(sub_node.name, sub_node)
 
     def _collect_taints(self, tree: ast.AST):
         """Pass 1: Walk the AST, index helper functions, track taint and provenance."""

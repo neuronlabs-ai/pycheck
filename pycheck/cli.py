@@ -309,6 +309,15 @@ def main():
             if hasattr(e, 'notebook_cell'):
                 diagnostics[0]['notebook_cell'] = e.notebook_cell
                 diagnostics[0]['notebook_cell_line'] = e.notebook_cell_line
+        except UnicodeDecodeError as e:
+            diagnostics = [{
+                "line": 1,
+                "col": 0,
+                "severity": "error",
+                "code": "PYCHECK_ENCODING",
+                "message": f"Source encoding mismatch ({e.encoding}): cannot decode bytes at position {e.start}-{e.end}",
+                "help": "Ensure the file bytes match its PEP 263 # coding: header (or re-save as UTF-8 without a conflicting header)."
+            }]
         except Exception as e:
             diagnostics = [{
                 "line": 1,

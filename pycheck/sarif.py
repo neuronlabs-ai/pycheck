@@ -17,6 +17,7 @@ _FLOW_RULES = {
     "F001": ("Future-tainted data reaches a model sink", "Future-derived data flows into a model training or prediction sink."),
     "F002": ("Test data reaches a training sink", "Test or contaminated partition data flows into a training sink."),
     "PYCHECK_SYNTAX": ("Python syntax error", "PyCheck could not parse this file as Python source."),
+    "PYCHECK_ENCODING": ("Source encoding mismatch", "File bytes do not match the declared PEP 263 source encoding."),
     "PYCHECK_ENGINE": ("PyCheck analysis error", "PyCheck could not complete analysis of this file."),
 }
 
